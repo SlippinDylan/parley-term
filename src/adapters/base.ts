@@ -4,6 +4,16 @@ import path from 'node:path';
 import type { SessionMessage, TurnState } from '../types.js';
 
 export const DEFAULT_SESSION_MAX_AGE_MS = 10 * 60 * 1000;
+const FS_MTIME_SKEW_MS = 50;
+
+export function resolveSessionCutoffMs(maxAgeMs: number, minMtimeMs?: number): number {
+  const ageCutoff = Date.now() - maxAgeMs;
+  if (minMtimeMs === undefined) {
+    return ageCutoff;
+  }
+  // Linux CLOCK_REALTIME_COARSE filesystem mtime updates can lag Date.now() by a few ms.
+  return Math.max(ageCutoff, Math.max(0, minMtimeMs - FS_MTIME_SKEW_MS));
+}
 
 export function expandHomeDir(targetPath: string, homeDir: string = os.homedir()): string {
   if (targetPath === '~') {
@@ -100,7 +110,7 @@ export async function readRecentFiles(
     return [];
   }
 
-  const cutoff = Math.max(Date.now() - maxAgeMs, minMtimeMs ?? 0);
+  const cutoff = resolveSessionCutoffMs(maxAgeMs, minMtimeMs);
   const matched: FileEntry[] = [];
   for (const name of entries) {
     if (!predicate(name)) {

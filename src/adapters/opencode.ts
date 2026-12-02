@@ -13,6 +13,7 @@ import {
   DEFAULT_SESSION_MAX_AGE_MS,
   extractTextContent,
   parseJsonlObjects,
+  resolveSessionCutoffMs,
   safeReadUtf8,
 } from './base.js';
 
@@ -52,7 +53,7 @@ export class OpenCodeAdapter implements AgentAdapter {
 
   async findSessionFile(options: FindSessionOptions): Promise<string | undefined> {
     const maxAgeMs = options.maxAgeMs ?? DEFAULT_SESSION_MAX_AGE_MS;
-    const cutoff = Math.max(Date.now() - maxAgeMs, options.minMtimeMs ?? 0);
+    const cutoff = resolveSessionCutoffMs(maxAgeMs, options.minMtimeMs);
 
     // OpenCode stores messages per session under <storageDir>/message/<sessionId>/*.json
     // or session metadata under <storageDir>/session/<projectId>/<sessionId>.json.
