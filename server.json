@@ -1,0 +1,36 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.SlippinDylan/parley-term",
+  "title": "Parley Term",
+  "description": "Peer-to-peer MCP server for orchestrating interactive coding CLI agents across native terminal tabs.",
+  "repository": {
+    "url": "https://github.com/SlippinDylan/parley-term",
+    "source": "github"
+  },
+  "version": "0.1.0",
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "parley-term",
+      "version": "0.1.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "PARLEY_DRIVER",
+          "description": "Optional terminal driver override: ghostty, iterm2, wezterm, kitty, or tmux.",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "PARLEY_DEBUG",
+          "description": "Set to 1 to emit debug logs to stderr.",
+          "isRequired": false,
+          "isSecret": false
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,152 @@
+name: Publish to npm
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run validation and npm pack --dry-run without publishing"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+  id-token: write
+
+concurrency:
+  group: publish-npm
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish Package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Evaluate release manifest
+        id: release
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const { execFileSync } = require("node:child_process");
+
+            const manifest = JSON.parse(fs.readFileSync("release.json", "utf8"));
+            const version = String(manifest.version ?? "").trim();
+            const publishFlag = manifest.publish === true;
+            const dryRun = process.env.DRY_RUN === "true";
+
+            if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) {
+              throw new Error(`Invalid version in release.json: ${version}`);
+            }
+
+            const tag = `v${version}`;
+            let shouldPublish = dryRun || publishFlag;
+
+            if (shouldPublish && !dryRun) {
+              const existingTag = execFileSync(
+                "git",
+                ["ls-remote", "--tags", "origin", `refs/tags/${tag}`],
+                { encoding: "utf8" },
+              ).trim();
+              if (existingTag) {
+                console.log(`Tag ${tag} already exists on origin; skipping publish.`);
+                shouldPublish = false;
+              }
+            } else if (!shouldPublish) {
+              console.log("release.json publish=false; skipping publish.");
+            }
+
+            const output = [
+              `should_publish=${shouldPublish}`,
+              `version=${version}`,
+              `tag=${tag}`,
+            ].join("\n");
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `${output}\n`);
+          '
+
+      - name: Report npm publish start
+        if: steps.release.outputs.should_publish == 'true' && inputs.dry_run != true
+        continue-on-error: true
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          if [[ -n "${DISCORD_WEBHOOK_URL:-}" ]]; then
+            node .github/scripts/discord-notify.mjs --stage-start "Publish to npm"
+          fi
+
+      - name: Verify package and server manifests match release.json
+        if: steps.release.outputs.should_publish == 'true'
+        env:
+          EXPECTED_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const expected = process.env.EXPECTED_VERSION;
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const srv = JSON.parse(fs.readFileSync("server.json", "utf8"));
+            if (pkg.version !== expected) {
+              throw new Error(`package.json version (${pkg.version}) !== release.json (${expected})`);
+            }
+            if (srv.version !== expected) {
+              throw new Error(`server.json version (${srv.version}) !== release.json (${expected})`);
+            }
+            if (srv.packages?.[0]?.version !== expected) {
+              throw new Error(`server.json packages[0].version (${srv.packages?.[0]?.version}) !== release.json (${expected})`);
+            }
+            console.log(`Manifest versions verified: ${expected}`);
+          '
+
+      - uses: actions/setup-node@v4
+        if: steps.release.outputs.should_publish == 'true'
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+          cache: npm
+
+      - name: Install dependencies
+        if: steps.release.outputs.should_publish == 'true'
+        run: npm ci
+
+      - name: Run typecheck, build, and tests
+        if: steps.release.outputs.should_publish == 'true'
+        run: npm run validate
+
+      - name: Dry-run package tarball
+        if: steps.release.outputs.should_publish == 'true' && inputs.dry_run == true
+        run: npm pack --dry-run
+
+      - name: Publish to npm
+        if: steps.release.outputs.should_publish == 'true' && inputs.dry_run != true
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          EXPECTED_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          if npm view "parley-term@${EXPECTED_VERSION}" version >/dev/null 2>&1; then
+            echo "parley-term@${EXPECTED_VERSION} is already published on npm; skipping upload."
+          else
+            npm publish --provenance --access public
+          fi
+
+      - name: Create GitHub Release and tag
+        if: steps.release.outputs.should_publish == 'true' && inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ steps.release.outputs.tag }}
+          TARGET_SHA: ${{ github.sha }}
+        run: gh release create "$TAG_NAME" --target "$TARGET_SHA" --title "$TAG_NAME" --generate-notes
+
+      - name: Report npm publish success
+        if: success() && steps.release.outputs.should_publish == 'true' && inputs.dry_run != true
+        continue-on-error: true
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          if [[ -n "${DISCORD_WEBHOOK_URL:-}" ]]; then
+            node .github/scripts/discord-notify.mjs --stage-result "Publish to npm" success
+          fi

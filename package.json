@@ -1,0 +1,69 @@
+{
+  "name": "parley-term",
+  "version": "0.1.0",
+  "description": "Peer-to-peer MCP server for orchestrating interactive coding CLI agents (Codex, Claude Code, Antigravity, OpenCode, Grok) across native terminal tabs.",
+  "type": "module",
+  "license": "MIT",
+  "author": "SlippinDylan",
+  "homepage": "https://github.com/SlippinDylan/parley-term#readme",
+  "bugs": {
+    "url": "https://github.com/SlippinDylan/parley-term/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/SlippinDylan/parley-term.git"
+  },
+  "mcpName": "io.github.SlippinDylan/parley-term",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "parley-term": "./dist/bin/parley-term.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "server.json"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "multi-agent",
+    "ghostty",
+    "iterm2",
+    "wezterm",
+    "kitty",
+    "tmux",
+    "codex",
+    "claude-code",
+    "antigravity",
+    "opencode",
+    "grok"
+  ],
+  "scripts": {
+    "build": "tsc && chmod +x dist/bin/parley-term.js",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:notify": "node --test .github/scripts/discord-notify.test.mjs",
+    "validate": "npm run typecheck && npm run build && npm test && npm run test:notify",
+    "prepublishOnly": "npm run validate"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.25.2",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.2"
+  }
+}

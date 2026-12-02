@@ -1,0 +1,345 @@
+import { mkdtempSync, mkdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { afterEach, describe, expect, it } from 'vitest';
+import { createParleyServer } from '../src/server.js';
+import type { OpenTabOptions, TerminalDriver, TerminalKey, TerminalTab } from '../src/types.js';
+
+class MockDriver implements TerminalDriver {
+  readonly kind = 'ghostty' as const;
+  tabs: TerminalTab[] = [
+    {
+      id: 'existing-user-tab',
+      driver: 'ghostty',
+      title: 'zsh',
+      cwd: '/tmp/existing',
+      pid: 1001,
+      isFocused: true,
+    },
+  ];
+  sentTexts: Array<{ tabId: string; text: string }> = [];
+  sentKeys: Array<{ tabId: string; key: TerminalKey }> = [];
+  closedTabs: string[] = [];
+
+  async isAvailable(): Promise<boolean> {
+    return true;
+  }
+
+  async listTabs(): Promise<TerminalTab[]> {
+    return [...this.tabs];
+  }
+
+  async openTab(options: OpenTabOptions): Promise<TerminalTab> {
+    const tab: TerminalTab = {
+      id: `tab-${this.tabs.length + 1}`,
+      driver: 'ghostty',
+      title: options.title ?? options.command,
+      cwd: options.cwd,
+      pid: 2000 + this.tabs.length,
+      isFocused: false,
+    };
+    this.tabs.push(tab);
+    return tab;
+  }
+
+  async sendText(tabId: string, text: string): Promise<void> {
+    this.sentTexts.push({ tabId, text });
+  }
+
+  async sendKey(tabId: string, key: TerminalKey): Promise<void> {
+    this.sentKeys.push({ tabId, key });
+  }
+
+  async closeTab(tabId: string): Promise<void> {
+    this.closedTabs.push(tabId);
+    this.tabs = this.tabs.filter((t) => t.id !== tabId);
+  }
+}
+
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe('Parley MCP Server E2E', () => {
+  it('supports full open -> send -> wait_for_reply -> read_history -> close lifecycle with guards', async () => {
+    const codexDir = mkdtempSync(path.join(os.tmpdir(), 'parley-term-e2e-'));
+    tempDirs.push(codexDir);
+    const dayDir = path.join(codexDir, '2026', '12', '02');
+    mkdirSync(dayDir, { recursive: true });
+    const sessionFile = path.join(dayDir, 'rollout-2026-12-02T15-00-00-thread-e2e.jsonl');
+    const workDir = path.join(codexDir, 'workspace');
+    mkdirSync(workDir, { recursive: true });
+
+    writeFileSync(
+      sessionFile,
+      [
+        JSON.stringify({ type: 'session_meta', payload: { id: 'thread-e2e', cwd: workDir } }),
+        JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message: 'init' } }),
+        JSON.stringify({ type: 'event_msg', payload: { type: 'agent_message', message: 'ready' } }),
+      ].join('\n') + '\n',
+    );
+
+    const driver = new MockDriver();
+    const server = createParleyServer({
+      version: '0.1.0',
+      driver,
+      adapterOptions: { codexSessionsDir: codexDir },
+      env: { PARLEY_SELF_TAB_ID: 'existing-user-tab' },
+      sleep: async () => undefined,
+      isPidAlive: () => true,
+    });
+
+    const client = new Client({ name: 'test-client', version: '0.1.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([
+      server.connect(serverTransport),
+      client.connect(clientTransport),
+    ]);
+
+    const { tools } = await client.listTools();
+    expect(tools.map((t) => t.name).sort()).toEqual([
+      'close_agent',
+      'list_agents',
+      'open_agent',
+      'read_history',
+      'send_key',
+      'send_message',
+      'wait_for_reply',
+    ]);
+
+    const openRes = await client.callTool({
+      name: 'open_agent',
+      arguments: { agent: 'codex', cwd: workDir, label: 'codex-worker' },
+    });
+    expect(openRes.isError).toBeFalsy();
+
+    // Prevent self-loop messaging
+    const selfMsgRes = await client.callTool({
+      name: 'send_message',
+      arguments: { target: 'existing-user-tab', message: 'loop' },
+    });
+    expect(selfMsgRes.isError).toBe(true);
+
+    // Prevent closing pre-existing external tab
+    const closeExternalRes = await client.callTool({
+      name: 'close_agent',
+      arguments: { target: 'existing-user-tab' },
+    });
+    expect(closeExternalRes.isError).toBe(true);
+    expect(driver.closedTabs).toHaveLength(0);
+
+    // Send real task to codex-worker
+    const sendRes = await client.callTool({
+      name: 'send_message',
+      arguments: { target: 'codex-worker', message: 'Review auth module', includeHeader: true, sender: 'antigravity' },
+    });
+    expect(sendRes.isError).toBeFalsy();
+    expect(driver.sentTexts.at(-1)?.text).toContain('[From antigravity | ref:');
+    expect(driver.sentKeys.at(-1)).toEqual({ tabId: 'tab-2', key: 'enter' });
+
+    // Simulate Codex completing the turn in its JSONL file
+    writeFileSync(
+      sessionFile,
+      [
+        JSON.stringify({ type: 'session_meta', payload: { id: 'thread-e2e', cwd: workDir } }),
+        JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message: 'init' } }),
+        JSON.stringify({ type: 'event_msg', payload: { type: 'agent_message', message: 'ready' } }),
+        JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message: 'Review auth module' } }),
+        JSON.stringify({ type: 'event_msg', payload: { type: 'agent_message', message: 'Auth check complete: no flaws found.' } }),
+      ].join('\n') + '\n',
+    );
+
+    const waitRes = await client.callTool({
+      name: 'wait_for_reply',
+      arguments: { target: 'codex-worker', timeoutSeconds: 5, stallWarningSeconds: 10 },
+    });
+    const waitPayload = JSON.parse((waitRes.content[0] as { text: string }).text) as {
+      outcome: string;
+      reply: string;
+    };
+    expect(waitPayload.outcome).toBe('completed');
+    expect(waitPayload.reply).toBe('Auth check complete: no flaws found.');
+
+    const historyRes = await client.callTool({
+      name: 'read_history',
+      arguments: { target: 'codex-worker', limit: 2 },
+    });
+    const historyPayload = JSON.parse((historyRes.content[0] as { text: string }).text) as {
+      messages: Array<{ role: string; text: string }>;
+    };
+    expect(historyPayload.messages).toHaveLength(2);
+
+    const closeRes = await client.callTool({
+      name: 'close_agent',
+      arguments: { target: 'codex-worker' },
+    });
+    expect(closeRes.isError).toBeFalsy();
+    expect(driver.closedTabs).toEqual(['tab-2']);
+
+    await Promise.all([client.close(), server.close()]);
+  });
+
+  it('isolates newly opened tabs from stale session files in the same cwd and supports stallWarningSeconds=0', async () => {
+    const codexDir = mkdtempSync(path.join(os.tmpdir(), 'parley-term-stale-'));
+    tempDirs.push(codexDir);
+    const dayDir = path.join(codexDir, '2026', '12', '02');
+    mkdirSync(dayDir, { recursive: true });
+    const workDir = path.join(codexDir, 'workspace');
+    mkdirSync(workDir, { recursive: true });
+
+    const staleFile = path.join(dayDir, 'rollout-2026-12-02T14-00-00-stale.jsonl');
+    writeFileSync(
+      staleFile,
+      [
+        JSON.stringify({ type: 'session_meta', payload: { id: 'stale-id', cwd: workDir } }),
+        JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message: 'old' } }),
+        JSON.stringify({ type: 'event_msg', payload: { type: 'agent_message', message: 'old reply' } }),
+      ].join('\n') + '\n',
+    );
+    const past = new Date(Date.now() - 10_000);
+    utimesSync(staleFile, past, past);
+
+    const driver = new MockDriver();
+    const server = createParleyServer({
+      version: '0.1.0',
+      driver,
+      adapterOptions: { codexSessionsDir: codexDir },
+      sleep: async () => undefined,
+      isPidAlive: () => true,
+    });
+
+    const client = new Client({ name: 'test-client', version: '0.1.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    await client.callTool({
+      name: 'open_agent',
+      arguments: { agent: 'codex', cwd: workDir, label: 'fresh-codex' },
+    });
+
+    // send_message must NOT bind to staleFile created before open_agent
+    const sendRes = await client.callTool({
+      name: 'send_message',
+      arguments: { target: 'fresh-codex', message: 'New task' },
+    });
+    const sendPayload = JSON.parse((sendRes.content[0] as { text: string }).text) as {
+      sessionPath: string | null;
+    };
+    expect(sendPayload.sessionPath).toBeNull();
+
+    // Now the newly spawned Codex writes its own fresh session file
+    const freshFile = path.join(dayDir, 'rollout-2026-12-02T16-30-00-fresh.jsonl');
+    writeFileSync(
+      freshFile,
+      [
+        JSON.stringify({ type: 'session_meta', payload: { id: 'fresh-id', cwd: workDir } }),
+        JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message: 'New task' } }),
+        JSON.stringify({ type: 'event_msg', payload: { type: 'agent_message', message: 'fresh reply' } }),
+      ].join('\n') + '\n',
+    );
+
+    const waitRes = await client.callTool({
+      name: 'wait_for_reply',
+      arguments: { target: 'fresh-codex', timeoutSeconds: 5, stallWarningSeconds: 0 },
+    });
+    const waitPayload = JSON.parse((waitRes.content[0] as { text: string }).text) as {
+      outcome: string;
+      sessionPath: string;
+      reply: string;
+    };
+    expect(waitPayload.outcome).toBe('completed');
+    expect(waitPayload.sessionPath).toBe(freshFile);
+    expect(waitPayload.reply).toBe('fresh reply');
+
+    await Promise.all([client.close(), server.close()]);
+  });
+
+  it('prevents concurrent agents in the same cwd from claiming each other’s session files', async () => {
+    const codexDir = mkdtempSync(path.join(os.tmpdir(), 'parley-term-multi-'));
+    tempDirs.push(codexDir);
+    const dayDir = path.join(codexDir, '2026', '12', '02');
+    mkdirSync(dayDir, { recursive: true });
+    const workDir = path.join(codexDir, 'shared-repo');
+    mkdirSync(workDir, { recursive: true });
+
+    const driver = new MockDriver();
+    const server = createParleyServer({
+      version: '0.1.0',
+      driver,
+      adapterOptions: { codexSessionsDir: codexDir },
+      sleep: async () => undefined,
+      isPidAlive: () => true,
+    });
+
+    const client = new Client({ name: 'test-client', version: '0.1.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    // Open codex-1 and bind it to rollout-1.jsonl
+    await client.callTool({
+      name: 'open_agent',
+      arguments: { agent: 'codex', cwd: workDir, label: 'codex-1' },
+    });
+    const file1 = path.join(dayDir, 'rollout-2026-12-02T16-35-00-one.jsonl');
+    writeFileSync(
+      file1,
+      [
+        JSON.stringify({ type: 'session_meta', payload: { id: 'one', cwd: workDir } }),
+        JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message: 'Task 1' } }),
+        JSON.stringify({ type: 'event_msg', payload: { type: 'agent_message', message: 'Reply 1' } }),
+      ].join('\n') + '\n',
+    );
+    const send1 = await client.callTool({
+      name: 'send_message',
+      arguments: { target: 'codex-1', message: 'Task 1' },
+    });
+    expect(JSON.parse((send1.content[0] as { text: string }).text).sessionPath).toBe(file1);
+
+    // Open codex-2 in the SAME workDir before it creates rollout-2.jsonl
+    await client.callTool({
+      name: 'open_agent',
+      arguments: { agent: 'codex', cwd: workDir, label: 'codex-2' },
+    });
+    // Backdate file1 slightly or keep same timestamp: even if file1 is newer than codex-2's open,
+    // codex-2 must NOT steal file1 because codex-1 already claimed it.
+    const send2 = await client.callTool({
+      name: 'send_message',
+      arguments: { target: 'codex-2', message: 'Task 2' },
+    });
+    expect(JSON.parse((send2.content[0] as { text: string }).text).sessionPath).toBeNull();
+
+    // Once codex-2 writes rollout-2.jsonl, wait_for_reply binds exclusively to file2
+    const file2 = path.join(dayDir, 'rollout-2026-12-02T16-35-01-two.jsonl');
+    writeFileSync(
+      file2,
+      [
+        JSON.stringify({ type: 'session_meta', payload: { id: 'two', cwd: workDir } }),
+        JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message: 'Task 2' } }),
+        JSON.stringify({ type: 'event_msg', payload: { type: 'agent_message', message: 'Reply 2' } }),
+      ].join('\n') + '\n',
+    );
+    const wait2 = await client.callTool({
+      name: 'wait_for_reply',
+      arguments: { target: 'codex-2', timeoutSeconds: 5 },
+    });
+    const wait2Payload = JSON.parse((wait2.content[0] as { text: string }).text) as {
+      outcome: string;
+      sessionPath: string;
+      reply: string;
+    };
+    expect(wait2Payload.outcome).toBe('completed');
+    expect(wait2Payload.sessionPath).toBe(file2);
+    expect(wait2Payload.reply).toBe('Reply 2');
+
+    await Promise.all([client.close(), server.close()]);
+  });
+});
