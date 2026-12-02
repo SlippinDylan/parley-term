@@ -79,6 +79,9 @@ export class KittyDriver implements TerminalDriver {
 
   async openTab(options: OpenTabOptions): Promise<TerminalTab> {
     const args = ['@', 'launch', '--type=tab', '--cwd', options.cwd];
+    if (!options.focus) {
+      args.push('--keep-focus');
+    }
     if (options.title) {
       args.push('--tab-title', options.title);
     }
@@ -97,7 +100,7 @@ export class KittyDriver implements TerminalDriver {
         driver: 'kitty',
         title: options.title ?? options.command,
         cwd: options.cwd,
-        isFocused: true,
+        isFocused: Boolean(options.focus),
       }
     );
   }

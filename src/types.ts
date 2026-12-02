@@ -39,6 +39,7 @@ export interface OpenTabOptions {
   command: string;
   args?: string[];
   env?: Record<string, string>;
+  focus?: boolean;
 }
 
 export interface TerminalDriver {

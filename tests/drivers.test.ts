@@ -64,6 +64,7 @@ describe('Terminal Drivers', () => {
     expect(opened.id).toBe('tab-3');
     const openCall = calls.find((c) => c.args[1]?.includes('new surface configuration'));
     expect(openCall?.args).toContain('FOO=bar');
+    expect(openCall?.args[6]).toBe('false');
 
     await driver.sendText('tab-3', 'line 1\nline 2');
     await driver.sendKey('tab-3', 'ctrl-c');
@@ -110,6 +111,8 @@ describe('Terminal Drivers', () => {
     });
     expect(opened.id).toBe('iterm-sess-2');
     expect(opened.cwd).toBe('/repo');
+    const openCall = calls.find((c) => c.args[1]?.includes('create tab with default profile'));
+    expect(openCall?.args[6]).toBe('false');
 
     await driver.sendText('iterm-sess-2', 'hello');
     await driver.sendKey('iterm-sess-2', 'enter');
@@ -126,10 +129,18 @@ describe('Terminal Drivers', () => {
           stdout: JSON.stringify([
             {
               window_id: 1,
+              pane_id: 10,
+              tab_title: 'main',
+              cwd: 'file:///Users/test/repo',
+              is_active: true,
+              tty_name: '/dev/ttys010',
+            },
+            {
+              window_id: 1,
               pane_id: 42,
               tab_title: 'opencode',
               cwd: 'file:///Users/test/repo',
-              is_active: true,
+              is_active: false,
               tty_name: '/dev/ttys020',
             },
           ]),
@@ -160,6 +171,8 @@ describe('Terminal Drivers', () => {
     expect(textCall?.stdin).toBe('review diff');
     const enterCall = calls.find((c) => c.args.includes('--no-paste'));
     expect(enterCall?.stdin).toBe('\r');
+    const restoreFocusCall = calls.find((c) => c.args.includes('activate-pane'));
+    expect(restoreFocusCall?.args).toEqual(['cli', 'activate-pane', '--pane-id', '10']);
   });
 
   it('KittyDriver parses nested OS windows/tabs and uses kitty @ remote commands', async () => {
@@ -205,6 +218,8 @@ describe('Terminal Drivers', () => {
     await driver.closeTab('77');
 
     expect(calls.some((c) => c.args.includes('--stdin') && c.stdin === 'check tests')).toBe(true);
+    const launchCall = calls.find((c) => c.args.includes('launch'));
+    expect(launchCall?.args).toContain('--keep-focus');
   });
 
   it('TmuxDriver uses load-buffer + paste-buffer -p for safe multiline text', async () => {
@@ -244,6 +259,18 @@ describe('Terminal Drivers', () => {
     const pasteCall = calls.find((c) => c.args.includes('paste-buffer'));
     expect(pasteCall?.args).toContain('-p');
     expect(pasteCall?.args).toContain('%9');
+
+    const bgOpenCall = calls.find((c) => c.args.includes('new-window'));
+    expect(bgOpenCall?.args).toContain('-d');
+
+    await driver.openTab({
+      cwd: '/repo',
+      title: 'focused-worker',
+      command: 'codex',
+      focus: true,
+    });
+    const focusedOpenCall = calls.filter((c) => c.args.includes('new-window')).at(-1);
+    expect(focusedOpenCall?.args).not.toContain('-d');
   });
 
   it('resolveDriver respects explicit preference and host terminal environment markers', async () => {

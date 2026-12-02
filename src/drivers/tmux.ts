@@ -76,7 +76,11 @@ export class TmuxDriver implements TerminalDriver {
     const baseCmd = buildShellCommandLine(options.command, options.args ?? []);
     const commandLine = envPrefix ? `${envPrefix} ${baseCmd}` : baseCmd;
 
-    const args = ['new-window', '-d', '-P', '-F', '#{pane_id}', '-c', options.cwd];
+    const args = ['new-window'];
+    if (!options.focus) {
+      args.push('-d');
+    }
+    args.push('-P', '-F', '#{pane_id}', '-c', options.cwd);
     if (options.title) {
       args.push('-n', options.title);
     }
@@ -92,7 +96,7 @@ export class TmuxDriver implements TerminalDriver {
         driver: 'tmux',
         title: options.title ?? options.command,
         cwd: options.cwd,
-        isFocused: false,
+        isFocused: Boolean(options.focus),
       }
     );
   }

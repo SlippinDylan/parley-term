@@ -43,9 +43,10 @@ on run argv
   set cwdArg to item 1 of argv
   set titleArg to item 2 of argv
   set cmdLineArg to item 3 of argv
-  set envCount to (item 4 of argv) as integer
+  set focusArg to item 4 of argv
+  set envCount to (item 5 of argv) as integer
   set envList to {}
-  repeat with i from 5 to (4 + envCount)
+  repeat with i from 6 to (5 + envCount)
     set end of envList to item i of argv
   end repeat
 
@@ -62,7 +63,11 @@ on run argv
       set initial input of conf to cmdLineArg & linefeed
     end if
 
+    set prevTab to missing value
     if (count of windows) > 0 then
+      try
+        set prevTab to selected tab of front window
+      end try
       set newTab to new tab in front window with configuration conf
       set winId to id of front window
     else
@@ -73,6 +78,12 @@ on run argv
 
     if titleArg is not "" then
       set name override of newTab to titleArg
+    end if
+
+    if prevTab is not missing value and focusArg is not "true" then
+      try
+        select tab prevTab
+      end try
     end if
 
     set tid to id of newTab
@@ -90,7 +101,7 @@ on run argv
     try
       set ttty to tty of term
     end try
-    return winId & "${FIELD_SEP}" & tid & "${FIELD_SEP}" & tname & "${FIELD_SEP}" & tcwd & "${FIELD_SEP}" & tpid & "${FIELD_SEP}" & ttty & "${FIELD_SEP}" & "true"
+    return winId & "${FIELD_SEP}" & tid & "${FIELD_SEP}" & tname & "${FIELD_SEP}" & tcwd & "${FIELD_SEP}" & tpid & "${FIELD_SEP}" & ttty & "${FIELD_SEP}" & focusArg
   end tell
 end run
 `.trim();
@@ -210,6 +221,7 @@ export class GhosttyDriver implements TerminalDriver {
       options.cwd,
       options.title ?? '',
       commandLine,
+      options.focus ? 'true' : 'false',
       String(envEntries.length),
       ...envEntries,
     ]);

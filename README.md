@@ -86,7 +86,7 @@ codex mcp add parley -- npx -y parley-term@latest
 | Tool | Purpose | Key Parameters |
 | :--- | :--- | :--- |
 | `list_agents` | Discover active terminal tabs and bound session files | — |
-| `open_agent` | Open a new tab running a CLI agent without touching existing tabs | `agent`, `cwd`, `label?`, `command?`, `args?`, `env?` |
+| `open_agent` | Open a new tab running a CLI agent without stealing focus or creating worktrees | `agent`, `cwd`, `label?`, `command?`, `args?`, `env?`, `focus?` |
 | `send_message` | Paste a prompt safely and press Enter after calibrated delay | `target`, `message`, `sender?`, `includeHeader?`, `pressEnter?` |
 | `wait_for_reply` | Wait on local session logs until turn completion, stall, exit, or timeout | `target`, `timeoutSeconds?`, `stallWarningSeconds?`, `sessionPath?` |
 | `read_history` | Read recent structured user/assistant messages from session logs | `target`, `limit?`, `sessionPath?` |

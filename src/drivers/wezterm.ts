@@ -56,6 +56,12 @@ export class WezTermDriver implements TerminalDriver {
   }
 
   async openTab(options: OpenTabOptions): Promise<TerminalTab> {
+    let previousFocusedPaneId: string | undefined;
+    if (!options.focus) {
+      const existingTabs = await this.listTabs().catch(() => []);
+      previousFocusedPaneId = existingTabs.find((tab) => tab.isFocused)?.id;
+    }
+
     const args = ['cli', 'spawn', '--cwd', options.cwd];
     const cmdTokens =
       Object.keys(options.env ?? {}).length > 0
@@ -81,6 +87,15 @@ export class WezTermDriver implements TerminalDriver {
       ]);
     }
 
+    if (!options.focus && previousFocusedPaneId && previousFocusedPaneId !== paneId) {
+      await this.exec('wezterm', [
+        'cli',
+        'activate-pane',
+        '--pane-id',
+        previousFocusedPaneId,
+      ]).catch(() => undefined);
+    }
+
     const tabs = await this.listTabs();
     return (
       tabs.find((tab) => tab.id === paneId) ?? {
@@ -88,7 +103,7 @@ export class WezTermDriver implements TerminalDriver {
         driver: 'wezterm',
         title: options.title ?? options.command,
         cwd: options.cwd,
-        isFocused: true,
+        isFocused: Boolean(options.focus),
       }
     );
   }

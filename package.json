@@ -1,6 +1,6 @@
 {
   "name": "parley-term",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Peer-to-peer MCP server for orchestrating interactive coding CLI agents (Codex, Claude Code, Antigravity, OpenCode, Grok) across native terminal tabs.",
   "type": "module",
   "license": "MIT",

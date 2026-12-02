@@ -36,10 +36,15 @@ on run argv
   set cwdArg to item 1 of argv
   set titleArg to item 2 of argv
   set cmdLineArg to item 3 of argv
+  set focusArg to item 4 of argv
 
   tell application "iTerm2"
+    set prevTab to missing value
     if (count of windows) > 0 then
       set targetWindow to current window
+      try
+        set prevTab to current tab of targetWindow
+      end try
       set newTab to (create tab with default profile in targetWindow)
     else
       set targetWindow to (create window with default profile)
@@ -66,6 +71,12 @@ on run argv
       tell s to write text fullCmd
     end if
 
+    if prevTab is not missing value and focusArg is not "true" then
+      try
+        select prevTab
+      end try
+    end if
+
     set wid to id of targetWindow as text
     set sid to unique ID of s
     set sname to name of s
@@ -73,7 +84,7 @@ on run argv
     try
       set stty to tty of s
     end try
-    return wid & "${FIELD_SEP}" & sid & "${FIELD_SEP}" & sname & "${FIELD_SEP}" & stty & "${FIELD_SEP}" & "true"
+    return wid & "${FIELD_SEP}" & sid & "${FIELD_SEP}" & sname & "${FIELD_SEP}" & stty & "${FIELD_SEP}" & focusArg
   end tell
 end run
 `.trim();
@@ -203,6 +214,7 @@ export class ITerm2Driver implements TerminalDriver {
       options.cwd,
       options.title ?? '',
       commandLine,
+      options.focus ? 'true' : 'false',
     ]);
 
     const tab = parseITermRecord(stdout.trim());

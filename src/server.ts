@@ -140,8 +140,13 @@ export function createParleyServer(options: ParleyServerOptions): McpServer {
         .record(z.string())
         .optional()
         .describe('Optional environment variables for the spawned tab.'),
+      focus: z
+        .boolean()
+        .optional()
+        .default(false)
+        .describe('Switch terminal focus to the new tab (default false to keep active focus).'),
     },
-    async ({ agent, cwd, label, command, args, env }) => {
+    async ({ agent, cwd, label, command, args, env, focus }) => {
       try {
         const driver = await getDriver();
         const adapter = adapters[agent as AgentKind];
@@ -159,6 +164,7 @@ export function createParleyServer(options: ParleyServerOptions): McpServer {
           command: cmd,
           args: mergedArgs,
           env,
+          focus,
         });
 
         const managed = registry.register({
