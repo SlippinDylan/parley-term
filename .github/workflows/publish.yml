@@ -105,8 +105,7 @@ jobs:
       - uses: actions/setup-node@v4
         if: steps.release.outputs.should_publish == 'true'
         with:
-          node-version: "22"
-          registry-url: "https://registry.npmjs.org"
+          node-version: "24"
           cache: npm
 
       - name: Install dependencies
@@ -124,9 +123,9 @@ jobs:
       - name: Publish to npm
         if: steps.release.outputs.should_publish == 'true' && inputs.dry_run != true
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           EXPECTED_VERSION: ${{ steps.release.outputs.version }}
         run: |
+          echo "Using npm $(npm --version)"
           if npm view "parley-term@${EXPECTED_VERSION}" version >/dev/null 2>&1; then
             echo "parley-term@${EXPECTED_VERSION} is already published on npm; skipping upload."
           else
