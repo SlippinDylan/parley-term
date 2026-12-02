@@ -11,6 +11,9 @@ export const AGENT_KINDS = [
 ] as const;
 export type AgentKind = (typeof AGENT_KINDS)[number];
 
+export const PERMISSION_MODES = ['default', 'auto', 'bypass'] as const;
+export type PermissionMode = (typeof PERMISSION_MODES)[number];
+
 export const TERMINAL_KEYS = [
   'enter',
   'escape',
@@ -80,7 +83,9 @@ export interface FindSessionOptions {
 export interface AgentAdapter {
   readonly kind: AgentKind;
   readonly defaultCommand: string;
+  readonly startupDelayMs?: number;
   defaultArgs(): string[];
+  permissionArgs?(mode: PermissionMode): string[];
   preEnterDelayMs(text: string): number;
   matchesProcess(titleOrCommand: string): boolean;
   findSessionFile(options: FindSessionOptions): Promise<string | undefined>;

@@ -177,11 +177,18 @@ const GHOSTTY_KEY_MAP: Record<TerminalKey, { key: string; modifiers: string }> =
 
 export class GhosttyDriver implements TerminalDriver {
   readonly kind = 'ghostty' as const;
+  private queue: Promise<unknown> = Promise.resolve();
 
   constructor(
     private readonly exec: CommandRunner = runCommand,
     private readonly platform: NodeJS.Platform = process.platform,
   ) {}
+
+  private enqueue<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.queue.then(fn, fn);
+    this.queue = next.catch(() => undefined);
+    return next;
+  }
 
   async isAvailable(): Promise<boolean> {
     if (this.platform !== 'darwin') {
@@ -199,54 +206,64 @@ export class GhosttyDriver implements TerminalDriver {
   }
 
   async listTabs(): Promise<TerminalTab[]> {
-    const { stdout } = await this.exec('osascript', ['-e', LIST_TABS_SCRIPT]);
-    const records = stdout
-      .split(RECORD_SEP)
-      .map((row) => row.trim())
-      .filter(Boolean);
+    return this.enqueue(async () => {
+      const { stdout } = await this.exec('osascript', ['-e', LIST_TABS_SCRIPT]);
+      const records = stdout
+        .split(RECORD_SEP)
+        .map((row) => row.trim())
+        .filter(Boolean);
 
-    return records.map(parseGhosttyTabRecord);
+      return records.map(parseGhosttyTabRecord);
+    });
   }
 
   async openTab(options: OpenTabOptions): Promise<TerminalTab> {
-    const commandLine = buildShellCommandLine(options.command, options.args ?? []);
-    const envEntries = Object.entries(options.env ?? {}).map(
-      ([key, value]) => `${key}=${value}`,
-    );
+    return this.enqueue(async () => {
+      const commandLine = buildShellCommandLine(options.command, options.args ?? []);
+      const envEntries = Object.entries(options.env ?? {}).map(
+        ([key, value]) => `${key}=${value}`,
+      );
 
-    const { stdout } = await this.exec('osascript', [
-      '-e',
-      OPEN_TAB_SCRIPT,
-      '--',
-      options.cwd,
-      options.title ?? '',
-      commandLine,
-      options.focus ? 'true' : 'false',
-      String(envEntries.length),
-      ...envEntries,
-    ]);
+      const { stdout } = await this.exec('osascript', [
+        '-e',
+        OPEN_TAB_SCRIPT,
+        '--',
+        options.cwd,
+        options.title ?? '',
+        commandLine,
+        options.focus ? 'true' : 'false',
+        String(envEntries.length),
+        ...envEntries,
+      ]);
 
-    return parseGhosttyTabRecord(stdout.trim());
+      return parseGhosttyTabRecord(stdout.trim());
+    });
   }
 
   async sendText(tabId: string, text: string): Promise<void> {
-    await this.exec('osascript', ['-e', SEND_TEXT_SCRIPT, '--', tabId, text]);
+    return this.enqueue(async () => {
+      await this.exec('osascript', ['-e', SEND_TEXT_SCRIPT, '--', tabId, text]);
+    });
   }
 
   async sendKey(tabId: string, key: TerminalKey): Promise<void> {
-    const mapped = GHOSTTY_KEY_MAP[key];
-    await this.exec('osascript', [
-      '-e',
-      SEND_KEY_SCRIPT,
-      '--',
-      tabId,
-      mapped.key,
-      mapped.modifiers,
-    ]);
+    return this.enqueue(async () => {
+      const mapped = GHOSTTY_KEY_MAP[key];
+      await this.exec('osascript', [
+        '-e',
+        SEND_KEY_SCRIPT,
+        '--',
+        tabId,
+        mapped.key,
+        mapped.modifiers,
+      ]);
+    });
   }
 
   async closeTab(tabId: string): Promise<void> {
-    await this.exec('osascript', ['-e', CLOSE_TAB_SCRIPT, '--', tabId]);
+    return this.enqueue(async () => {
+      await this.exec('osascript', ['-e', CLOSE_TAB_SCRIPT, '--', tabId]);
+    });
   }
 }
 

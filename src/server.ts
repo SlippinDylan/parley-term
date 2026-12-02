@@ -5,15 +5,17 @@ import {
   createAdapterRegistry,
   type AdapterRegistryOptions,
 } from './adapters/index.js';
-import { deliverAgentMessage, type SleepFn } from './core/messaging.js';
+import { deliverAgentMessage, defaultSleep, type SleepFn } from './core/messaging.js';
 import { AgentRegistry } from './core/registry.js';
 import { waitForAgentReply, type PidChecker } from './core/waiter.js';
 import { resolveDriver, type DriverFactoryOptions } from './drivers/index.js';
 import {
   AGENT_KINDS,
+  PERMISSION_MODES,
   TERMINAL_KEYS,
   type AgentKind,
   type ManagedAgent,
+  type PermissionMode,
   type TerminalDriver,
 } from './types.js';
 import { logger } from './utils/logger.js';
@@ -45,6 +47,20 @@ function jsonContent(payload: unknown): {
   return {
     content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
   };
+}
+
+export function resolvePermissionMode(
+  explicit?: PermissionMode,
+  env: NodeJS.ProcessEnv = process.env,
+): PermissionMode {
+  if (explicit) {
+    return explicit;
+  }
+  const raw = env.PARLEY_PERMISSION_MODE?.trim().toLowerCase();
+  if (raw === 'auto' || raw === 'bypass' || raw === 'default') {
+    return raw;
+  }
+  return 'default';
 }
 
 export function createParleyServer(options: ParleyServerOptions): McpServer {
@@ -145,8 +161,14 @@ export function createParleyServer(options: ParleyServerOptions): McpServer {
         .optional()
         .default(false)
         .describe('Switch terminal focus to the new tab (default false to keep active focus).'),
+      permissionMode: z
+        .enum(PERMISSION_MODES)
+        .optional()
+        .describe(
+          'Optional permission preset (default, auto, bypass). Falls back to PARLEY_PERMISSION_MODE env var or default.',
+        ),
     },
-    async ({ agent, cwd, label, command, args, env, focus }) => {
+    async ({ agent, cwd, label, command, args, env, focus, permissionMode }) => {
       try {
         const driver = await getDriver();
         const adapter = adapters[agent as AgentKind];
@@ -156,8 +178,14 @@ export function createParleyServer(options: ParleyServerOptions): McpServer {
           throw new Error('Explicit "command" is required when agent is "custom".');
         }
 
-        const mergedArgs = [...adapter.defaultArgs(), ...(args ?? [])];
+        const resolvedMode = resolvePermissionMode(permissionMode, options.env);
+        const mergedArgs = [
+          ...adapter.defaultArgs(),
+          ...(adapter.permissionArgs?.(resolvedMode) ?? []),
+          ...(args ?? []),
+        ];
         const tabLabel = label ?? `${agent}-${Date.now().toString(36).slice(-4)}`;
+        const openedAtMs = Date.now();
         const tab = await driver.openTab({
           cwd: resolvedCwd,
           title: tabLabel,
@@ -166,6 +194,11 @@ export function createParleyServer(options: ParleyServerOptions): McpServer {
           env,
           focus,
         });
+
+        const startupDelayMs = adapter.startupDelayMs ?? 0;
+        if (startupDelayMs > 0) {
+          await (options.sleep ?? defaultSleep)(startupDelayMs);
+        }
 
         const managed = registry.register({
           tabId: tab.id,
@@ -176,8 +209,8 @@ export function createParleyServer(options: ParleyServerOptions): McpServer {
           pid: tab.pid,
           tty: tab.tty,
           openedByParley: true,
-          openedAtMs: Date.now(),
-          createdAt: new Date().toISOString(),
+          openedAtMs,
+          createdAt: new Date(openedAtMs).toISOString(),
         });
 
         return jsonContent({
@@ -187,6 +220,7 @@ export function createParleyServer(options: ParleyServerOptions): McpServer {
           agentKind: managed.agentKind,
           cwd: managed.cwd,
           pid: managed.pid ?? null,
+          permissionMode: resolvedMode,
         });
       } catch (error) {
         logger.error('open_agent failed', error);

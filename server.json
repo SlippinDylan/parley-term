@@ -7,13 +7,13 @@
     "url": "https://github.com/SlippinDylan/parley-term",
     "source": "github"
   },
-  "version": "0.1.1",
+  "version": "0.1.2",
   "packages": [
     {
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "parley-term",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "transport": {
         "type": "stdio"
       },
@@ -21,6 +21,12 @@
         {
           "name": "PARLEY_DRIVER",
           "description": "Optional terminal driver override: ghostty, iterm2, wezterm, kitty, or tmux.",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "PARLEY_PERMISSION_MODE",
+          "description": "Default permission preset for opened agents: default, auto, or bypass.",
           "isRequired": false,
           "isSecret": false
         },

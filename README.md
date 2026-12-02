@@ -86,7 +86,7 @@ codex mcp add parley -- npx -y parley-term@latest
 | Tool | Purpose | Key Parameters |
 | :--- | :--- | :--- |
 | `list_agents` | Discover active terminal tabs and bound session files | — |
-| `open_agent` | Open a new tab running a CLI agent without stealing focus or creating worktrees | `agent`, `cwd`, `label?`, `command?`, `args?`, `env?`, `focus?` |
+| `open_agent` | Open a new tab running a CLI agent without stealing focus or creating worktrees | `agent`, `cwd`, `label?`, `command?`, `args?`, `env?`, `focus?`, `permissionMode?` |
 | `send_message` | Paste a prompt safely and press Enter after calibrated delay | `target`, `message`, `sender?`, `includeHeader?`, `pressEnter?` |
 | `wait_for_reply` | Wait on local session logs until turn completion, stall, exit, or timeout | `target`, `timeoutSeconds?`, `stallWarningSeconds?`, `sessionPath?` |
 | `read_history` | Read recent structured user/assistant messages from session logs | `target`, `limit?`, `sessionPath?` |
@@ -105,6 +105,7 @@ npm run validate
 | Variable | Description |
 | :--- | :--- |
 | `PARLEY_DRIVER` | Override detected terminal driver (`ghostty`, `iterm2`, `wezterm`, `kitty`, `tmux`) |
+| `PARLEY_PERMISSION_MODE` | Default permission preset for `open_agent` (`default`, `auto`, `bypass`) |
 | `PARLEY_TMUX_SOCKET` | Custom tmux socket path |
 | `PARLEY_SELF_TAB_ID` | Override caller tab ID for self-loop protection |
 | `PARLEY_DEBUG=1` | Emit diagnostic logs to `stderr` (never `stdout`) |

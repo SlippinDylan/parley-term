@@ -2,6 +2,7 @@ import type {
   AgentAdapter,
   AgentKind,
   FindSessionOptions,
+  PermissionMode,
   SessionMessage,
   TurnState,
 } from '../types.js';
@@ -21,6 +22,10 @@ export class CustomAdapter implements AgentAdapter {
   }
 
   defaultArgs(): string[] {
+    return [];
+  }
+
+  permissionArgs(_mode: PermissionMode): string[] {
     return [];
   }
 
@@ -50,6 +55,7 @@ export interface AdapterRegistryOptions {
   claudeProjectsDir?: string;
   antigravityBrainDir?: string;
   openCodeStorageDir?: string;
+  openCodeDbPath?: string;
   grokHome?: string;
 }
 
@@ -60,7 +66,10 @@ export function createAdapterRegistry(
     codex: new CodexAdapter({ sessionsDir: options.codexSessionsDir }),
     claude: new ClaudeAdapter({ projectsDir: options.claudeProjectsDir }),
     antigravity: new AntigravityAdapter({ brainDir: options.antigravityBrainDir }),
-    opencode: new OpenCodeAdapter({ storageDir: options.openCodeStorageDir }),
+    opencode: new OpenCodeAdapter({
+      storageDir: options.openCodeStorageDir,
+      dbPath: options.openCodeDbPath,
+    }),
     grok: new GrokAdapter({ grokHome: options.grokHome }),
     custom: new CustomAdapter(),
   };

@@ -19,6 +19,7 @@ class MockDriver implements TerminalDriver {
       isFocused: true,
     },
   ];
+  openedOptions: OpenTabOptions[] = [];
   sentTexts: Array<{ tabId: string; text: string }> = [];
   sentKeys: Array<{ tabId: string; key: TerminalKey }> = [];
   closedTabs: string[] = [];
@@ -32,6 +33,7 @@ class MockDriver implements TerminalDriver {
   }
 
   async openTab(options: OpenTabOptions): Promise<TerminalTab> {
+    this.openedOptions.push(options);
     const tab: TerminalTab = {
       id: `tab-${this.tabs.length + 1}`,
       driver: 'ghostty',
@@ -339,6 +341,65 @@ describe('Parley MCP Server E2E', () => {
     expect(wait2Payload.outcome).toBe('completed');
     expect(wait2Payload.sessionPath).toBe(file2);
     expect(wait2Payload.reply).toBe('Reply 2');
+
+    await Promise.all([client.close(), server.close()]);
+  });
+
+  it('resolves PARLEY_PERMISSION_MODE env and explicit permissionMode per agent kind', async () => {
+    const driver = new MockDriver();
+    const server = createParleyServer({
+      version: '0.1.2',
+      driver,
+      env: { PARLEY_PERMISSION_MODE: 'auto' },
+      sleep: async () => undefined,
+      isPidAlive: () => true,
+    });
+
+    const client = new Client({ name: 'test-client', version: '0.1.2' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    const autoCodex = await client.callTool({
+      name: 'open_agent',
+      arguments: { agent: 'codex', cwd: '/tmp/repo', label: 'auto-codex' },
+    });
+    expect(JSON.parse((autoCodex.content[0] as { text: string }).text).permissionMode).toBe('auto');
+    expect(driver.openedOptions.at(-1)?.args).toEqual([
+      '-c',
+      'check_for_update_on_startup=false',
+      '-a',
+      'never',
+      '-s',
+      'workspace-write',
+    ]);
+
+    const bypassGrok = await client.callTool({
+      name: 'open_agent',
+      arguments: {
+        agent: 'grok',
+        cwd: '/tmp/repo',
+        label: 'bypass-grok',
+        permissionMode: 'bypass',
+      },
+    });
+    expect(JSON.parse((bypassGrok.content[0] as { text: string }).text).permissionMode).toBe('bypass');
+    expect(driver.openedOptions.at(-1)?.args).toEqual([
+      '--permission-mode',
+      'bypassPermissions',
+      '--sandbox',
+      'off',
+    ]);
+
+    await client.callTool({
+      name: 'open_agent',
+      arguments: { agent: 'claude', cwd: '/tmp/repo', label: 'auto-claude' },
+    });
+    expect(driver.openedOptions.at(-1)?.args).toEqual([
+      '--permission-mode',
+      'acceptEdits',
+      '--allowedTools',
+      expect.stringContaining('mcp__parley-term__open_agent'),
+    ]);
 
     await Promise.all([client.close(), server.close()]);
   });

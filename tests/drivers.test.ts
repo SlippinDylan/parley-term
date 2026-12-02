@@ -296,4 +296,30 @@ describe('Terminal Drivers', () => {
     });
     expect(forcedTmux.kind).toBe('tmux');
   });
+
+  it('GhosttyDriver serializes concurrent AppleScript executions via its internal mutex', async () => {
+    let active = 0;
+    let maxActive = 0;
+    const exec: CommandRunner = async (_file, args) => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await new Promise((r) => setTimeout(r, 15));
+      active -= 1;
+      if (args[1]?.includes('set out to ""')) {
+        return { stdout: '', stderr: '' };
+      }
+      return {
+        stdout: ['win-1', 'tab-x', 'worker', '/repo', '111', '/dev/ttys009', 'false'].join(SEP),
+        stderr: '',
+      };
+    };
+
+    const driver = new GhosttyDriver(exec, 'darwin');
+    await Promise.all([
+      driver.openTab({ cwd: '/repo', title: 'w1', command: 'codex' }),
+      driver.openTab({ cwd: '/repo', title: 'w2', command: 'claude' }),
+      driver.listTabs(),
+    ]);
+    expect(maxActive).toBe(1);
+  });
 });

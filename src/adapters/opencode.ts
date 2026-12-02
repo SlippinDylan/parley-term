@@ -1,9 +1,11 @@
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { runCommand } from '../drivers/exec.js';
 import type {
   AgentAdapter,
   FindSessionOptions,
+  PermissionMode,
   SessionMessage,
   TurnState,
 } from '../types.js';
@@ -19,6 +21,7 @@ import {
 
 export interface OpenCodeAdapterOptions {
   storageDir?: string;
+  dbPath?: string;
 }
 
 interface OpenCodeMessageMeta {
@@ -28,18 +31,32 @@ interface OpenCodeMessageMeta {
   completed?: number;
 }
 
+type SqliteRow = Record<string, unknown>;
+
 export class OpenCodeAdapter implements AgentAdapter {
   readonly kind = 'opencode' as const;
   readonly defaultCommand = 'opencode';
+  readonly startupDelayMs = 1500;
   private readonly storageDir: string;
+  private readonly dbPath: string;
 
   constructor(options: OpenCodeAdapterOptions = {}) {
     this.storageDir =
       options.storageDir ??
       path.join(os.homedir(), '.local', 'share', 'opencode', 'storage');
+    this.dbPath =
+      options.dbPath ??
+      path.join(path.dirname(this.storageDir), 'opencode.db');
   }
 
   defaultArgs(): string[] {
+    return [];
+  }
+
+  permissionArgs(mode: PermissionMode): string[] {
+    if (mode === 'auto' || mode === 'bypass') {
+      return ['--auto'];
+    }
     return [];
   }
 
@@ -55,20 +72,19 @@ export class OpenCodeAdapter implements AgentAdapter {
     const maxAgeMs = options.maxAgeMs ?? DEFAULT_SESSION_MAX_AGE_MS;
     const cutoff = resolveSessionCutoffMs(maxAgeMs, options.minMtimeMs);
 
-    // OpenCode stores messages per session under <storageDir>/message/<sessionId>/*.json
-    // or session metadata under <storageDir>/session/<projectId>/<sessionId>.json.
+    if (await isFile(this.dbPath)) {
+      const dbMatch = await findSessionInSqlite(this.dbPath, options, cutoff);
+      if (dbMatch || options.cwd) {
+        return dbMatch;
+      }
+    }
+
+    // Legacy OpenCode file storage fallback (<storageDir>/message/<sessionId>/*.json).
     const messageRoot = path.join(this.storageDir, 'message');
     if (options.sessionId) {
       const directMessageDir = path.join(messageRoot, options.sessionId);
-      if (!options.excludePaths?.has(directMessageDir)) {
-        try {
-          const stat = await fs.stat(directMessageDir);
-          if (stat.isDirectory()) {
-            return directMessageDir;
-          }
-        } catch {
-          // Continue scanning.
-        }
+      if (!options.excludePaths?.has(directMessageDir) && (await isDirectory(directMessageDir))) {
+        return directMessageDir;
       }
     }
 
@@ -97,15 +113,14 @@ export class OpenCodeAdapter implements AgentAdapter {
       }
     }
 
-    const newestMessageDir = await findNewestSubdir(messageRoot, cutoff, options.excludePaths);
-    if (newestMessageDir) {
-      return newestMessageDir;
-    }
-
-    return undefined;
+    return findNewestSubdir(messageRoot, cutoff, options.excludePaths);
   }
 
   async readTurnState(sessionPath: string): Promise<TurnState> {
+    const virtual = parseSqliteVirtualPath(sessionPath);
+    if (virtual) {
+      return readSqliteTurnState(sessionPath, virtual.dbPath, virtual.sessionId);
+    }
     if (await isDirectory(sessionPath)) {
       return this.readDirectorySessionState(sessionPath);
     }
@@ -117,6 +132,11 @@ export class OpenCodeAdapter implements AgentAdapter {
   }
 
   async readMessages(sessionPath: string, limit: number): Promise<SessionMessage[]> {
+    const virtual = parseSqliteVirtualPath(sessionPath);
+    if (virtual) {
+      const { messages } = await readSqliteConversation(virtual.dbPath, virtual.sessionId);
+      return limit > 0 ? messages.slice(-limit) : messages;
+    }
     if (await isDirectory(sessionPath)) {
       const { messages } = await this.readDirectoryMessages(sessionPath);
       return limit > 0 ? messages.slice(-limit) : messages;
@@ -172,7 +192,12 @@ export class OpenCodeAdapter implements AgentAdapter {
     let explicitDone = false;
 
     parsedMessages.forEach((item, idx) => {
-      const role = item.meta.role === 'user' ? 'user' : item.meta.role === 'assistant' ? 'assistant' : undefined;
+      const role =
+        item.meta.role === 'user'
+          ? 'user'
+          : item.meta.role === 'assistant'
+            ? 'assistant'
+            : undefined;
       if (!role) {
         return;
       }
@@ -233,6 +258,216 @@ export class OpenCodeAdapter implements AgentAdapter {
   }
 }
 
+function parseSqliteVirtualPath(sessionPath: string): { dbPath: string; sessionId: string } | undefined {
+  const hashIdx = sessionPath.lastIndexOf('#');
+  if (hashIdx <= 0) {
+    return undefined;
+  }
+  const dbPath = sessionPath.slice(0, hashIdx);
+  const sessionId = sessionPath.slice(hashIdx + 1);
+  if (!dbPath.endsWith('.db') || !sessionId) {
+    return undefined;
+  }
+  return { dbPath, sessionId };
+}
+
+async function querySqliteRows(
+  dbPath: string,
+  sql: string,
+  params: Array<string | number> = [],
+): Promise<SqliteRow[]> {
+  try {
+    const sqliteMod = await import('node:sqlite');
+    const db = new sqliteMod.DatabaseSync(dbPath, { readOnly: true });
+    try {
+      return db.prepare(sql).all(...params) as SqliteRow[];
+    } finally {
+      db.close();
+    }
+  } catch {
+    // Fallback to sqlite3 CLI on Node runtimes older than v22.5.0 without node:sqlite.
+    const renderedSql = bindSqliteCliParams(sql, params);
+    try {
+      const { stdout } = await runCommand('sqlite3', ['-readonly', '-json', dbPath, renderedSql]);
+      const parsed: unknown = stdout.trim() ? JSON.parse(stdout) : [];
+      return Array.isArray(parsed) ? (parsed as SqliteRow[]) : [];
+    } catch {
+      return [];
+    }
+  }
+}
+
+function bindSqliteCliParams(sql: string, params: Array<string | number>): string {
+  let idx = 0;
+  return sql.replace(/\?/g, () => {
+    const value = params[idx++];
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      return String(value);
+    }
+    const str = String(value ?? '');
+    return `'${str.replace(/'/g, "''")}'`;
+  });
+}
+
+async function findSessionInSqlite(
+  dbPath: string,
+  options: FindSessionOptions,
+  cutoffMs: number,
+): Promise<string | undefined> {
+  const rows = await querySqliteRows(
+    dbPath,
+    'SELECT id, directory, time_updated FROM session_v2 WHERE time_updated >= ? ORDER BY time_updated DESC LIMIT 50',
+    [cutoffMs],
+  );
+  const normalizedCwd = options.cwd ? path.resolve(options.cwd) : undefined;
+
+  for (const row of rows) {
+    const id = typeof row.id === 'string' ? row.id : undefined;
+    const directory = typeof row.directory === 'string' ? row.directory : undefined;
+    if (!id) {
+      continue;
+    }
+    const virtualPath = `${dbPath}#${id}`;
+    if (options.excludePaths?.has(virtualPath)) {
+      continue;
+    }
+    if (options.sessionId && id === options.sessionId) {
+      return virtualPath;
+    }
+    if (normalizedCwd && (!directory || path.resolve(directory) !== normalizedCwd)) {
+      continue;
+    }
+    return virtualPath;
+  }
+
+  return undefined;
+}
+
+async function readSqliteConversation(
+  dbPath: string,
+  sessionId: string,
+): Promise<{
+  messages: SessionMessage[];
+  lastAssistantIdx: number;
+  lastUserIdx: number;
+  explicitDone: boolean;
+  explicitWorking: boolean;
+}> {
+  const [sessionRows, messageRows, partRows] = await Promise.all([
+    querySqliteRows(
+      dbPath,
+      'SELECT time_updated, time_idle, idle_outcome FROM session_v2 WHERE id = ? LIMIT 1',
+      [sessionId],
+    ),
+    querySqliteRows(
+      dbPath,
+      'SELECT id, type, seq, time_created, data FROM session_message WHERE session_id = ? ORDER BY seq ASC, time_created ASC',
+      [sessionId],
+    ),
+    querySqliteRows(
+      dbPath,
+      'SELECT message_id, ordinal, type, data FROM session_part WHERE session_id = ? ORDER BY ordinal ASC',
+      [sessionId],
+    ),
+  ]);
+
+  const partsByMessage = new Map<string, string[]>();
+  for (const part of partRows) {
+    const msgId = typeof part.message_id === 'string' ? part.message_id : undefined;
+    const partType = typeof part.type === 'string' ? part.type : '';
+    const partDataRaw = typeof part.data === 'string' ? part.data : '';
+    if (!msgId || partType !== 'text' || !partDataRaw) {
+      continue;
+    }
+    try {
+      const parsed = JSON.parse(partDataRaw) as Record<string, unknown>;
+      if (typeof parsed.text === 'string' && parsed.text.trim()) {
+        const list = partsByMessage.get(msgId) ?? [];
+        list.push(parsed.text.trim());
+        partsByMessage.set(msgId, list);
+      }
+    } catch {
+      // Ignore malformed JSON part.
+    }
+  }
+
+  const messages: SessionMessage[] = [];
+  let lastAssistantIdx = -1;
+  let lastUserIdx = -1;
+  let explicitDone = false;
+  let explicitWorking = false;
+
+  messageRows.forEach((row, idx) => {
+    const id = typeof row.id === 'string' ? row.id : '';
+    const type = typeof row.type === 'string' ? row.type : '';
+    const created = typeof row.time_created === 'number' ? row.time_created : 0;
+    const timestamp = created > 0 ? new Date(created).toISOString() : undefined;
+
+    if (type === 'user') {
+      let text = '';
+      if (typeof row.data === 'string' && row.data) {
+        try {
+          const parsed = JSON.parse(row.data) as Record<string, unknown>;
+          text = extractTextContent(parsed.text ?? parsed.content);
+        } catch {
+          // Ignore partial JSON.
+        }
+      }
+      lastUserIdx = idx;
+      explicitDone = false;
+      explicitWorking = true;
+      if (text) {
+        messages.push({ role: 'user', text, timestamp });
+      }
+      return;
+    }
+
+    if (type === 'assistant') {
+      const text = (partsByMessage.get(id) ?? []).join('\n').trim();
+      if (text) {
+        lastAssistantIdx = idx;
+        messages.push({ role: 'assistant', text, timestamp });
+      }
+      return;
+    }
+
+    if (type === 'idle') {
+      lastAssistantIdx = idx;
+      explicitDone = true;
+      explicitWorking = false;
+    }
+  });
+
+  const sessionMeta = sessionRows[0];
+  if (sessionMeta && messages.some((m) => m.role === 'assistant')) {
+    const timeIdle = typeof sessionMeta.time_idle === 'number' ? sessionMeta.time_idle : 0;
+    const timeUpdated = typeof sessionMeta.time_updated === 'number' ? sessionMeta.time_updated : 0;
+    if (timeIdle > 0 && timeIdle >= timeUpdated && lastUserIdx < lastAssistantIdx) {
+      explicitDone = true;
+      explicitWorking = false;
+    }
+  }
+
+  return { messages, lastAssistantIdx, lastUserIdx, explicitDone, explicitWorking };
+}
+
+async function readSqliteTurnState(
+  sessionPath: string,
+  dbPath: string,
+  sessionId: string,
+): Promise<TurnState> {
+  const { messages, lastAssistantIdx, lastUserIdx, explicitDone, explicitWorking } =
+    await readSqliteConversation(dbPath, sessionId);
+  return buildTurnStateFromMessages(
+    sessionPath,
+    messages,
+    lastAssistantIdx,
+    lastUserIdx,
+    explicitDone,
+    explicitWorking,
+  );
+}
+
 function parseOpenCodeFileState(sessionPath: string, raw: string): TurnState {
   const messages = parseOpenCodeFileMessages(raw);
   let lastUserIdx = -1;
@@ -279,6 +514,14 @@ function toSessionMessages(items: unknown[]): SessionMessage[] {
     }
   }
   return messages;
+}
+
+async function isFile(targetPath: string): Promise<boolean> {
+  try {
+    return (await fs.stat(targetPath)).isFile();
+  } catch {
+    return false;
+  }
 }
 
 async function isDirectory(targetPath: string): Promise<boolean> {

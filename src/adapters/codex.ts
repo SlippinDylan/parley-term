@@ -4,6 +4,7 @@ import path from 'node:path';
 import type {
   AgentAdapter,
   FindSessionOptions,
+  PermissionMode,
   SessionMessage,
   TurnState,
 } from '../types.js';
@@ -25,6 +26,7 @@ export interface CodexAdapterOptions {
 export class CodexAdapter implements AgentAdapter {
   readonly kind = 'codex' as const;
   readonly defaultCommand = 'codex';
+  readonly startupDelayMs = 1500;
   private readonly sessionsDir: string;
 
   constructor(options: CodexAdapterOptions = {}) {
@@ -34,6 +36,16 @@ export class CodexAdapter implements AgentAdapter {
 
   defaultArgs(): string[] {
     return ['-c', 'check_for_update_on_startup=false'];
+  }
+
+  permissionArgs(mode: PermissionMode): string[] {
+    if (mode === 'auto') {
+      return ['-a', 'never', '-s', 'workspace-write'];
+    }
+    if (mode === 'bypass') {
+      return ['--dangerously-bypass-approvals-and-sandbox'];
+    }
+    return [];
   }
 
   preEnterDelayMs(text: string): number {
@@ -100,7 +112,7 @@ export class CodexAdapter implements AgentAdapter {
       return { status: 'unknown', messageCount: 0, sessionPath };
     }
 
-    const { messages, lastAssistantIdx, lastUserIdx, explicitDone } =
+    const { messages, lastAssistantIdx, lastUserIdx, explicitDone, explicitWorking } =
       parseCodexEvents(parseJsonlObjects(raw));
     return buildTurnStateFromMessages(
       sessionPath,
@@ -108,6 +120,7 @@ export class CodexAdapter implements AgentAdapter {
       lastAssistantIdx,
       lastUserIdx,
       explicitDone,
+      explicitWorking,
     );
   }
 
@@ -126,11 +139,14 @@ function parseCodexEvents(events: Record<string, unknown>[]): {
   lastAssistantIdx: number;
   lastUserIdx: number;
   explicitDone: boolean;
+  explicitWorking: boolean;
 } {
   const messages: SessionMessage[] = [];
   let lastAssistantIdx = -1;
   let lastUserIdx = -1;
   let explicitDone = false;
+  let explicitWorking = false;
+  let hasTaskLifecycle = false;
 
   events.forEach((event, idx) => {
     const eventType = typeof event.type === 'string' ? event.type : '';
@@ -139,17 +155,24 @@ function parseCodexEvents(events: Record<string, unknown>[]): {
     if (eventType === 'event_msg' && event.payload && typeof event.payload === 'object') {
       const payload = event.payload as Record<string, unknown>;
       const payloadType = typeof payload.type === 'string' ? payload.type : '';
-      if (payloadType === 'user_message') {
+      if (payloadType === 'task_started') {
+        hasTaskLifecycle = true;
+      }
+      if (payloadType === 'user_message' || payloadType === 'task_started') {
         lastUserIdx = idx;
         explicitDone = false;
+        explicitWorking = true;
         const text = extractTextContent(payload.message ?? payload.text);
         if (text) {
           messages.push({ role: 'user', text, timestamp });
         }
-      } else if (payloadType === 'agent_message') {
+      } else if (payloadType === 'agent_message' || payloadType === 'task_complete') {
         lastAssistantIdx = idx;
         explicitDone = true;
-        const text = extractTextContent(payload.message ?? payload.text);
+        explicitWorking = false;
+        const text = extractTextContent(
+          payload.last_agent_message ?? payload.message ?? payload.text,
+        );
         if (text) {
           messages.push({ role: 'assistant', text, timestamp });
         }
@@ -162,19 +185,33 @@ function parseCodexEvents(events: Record<string, unknown>[]): {
       const payloadType = typeof payload.type === 'string' ? payload.type : '';
       const role = typeof payload.role === 'string' ? payload.role : '';
       if (payloadType === 'message' && role === 'user') {
+        const text = extractTextContent(payload.content);
+        if (text.startsWith('# AGENTS.md instructions')) {
+          return;
+        }
         lastUserIdx = idx;
         explicitDone = false;
-        const text = extractTextContent(payload.content);
+        explicitWorking = true;
         if (text) {
           messages.push({ role: 'user', text, timestamp });
         }
       } else if (
+        payloadType === 'function_call' ||
+        payloadType === 'custom_tool_call' ||
+        payloadType === 'mcp_tool_call'
+      ) {
+        explicitDone = false;
+        explicitWorking = true;
+      } else if (
         (payloadType === 'message' && role === 'assistant') ||
         payloadType === 'agent_message'
       ) {
-        lastAssistantIdx = idx;
         const text = extractTextContent(payload.content ?? payload.message);
         if (text) {
+          lastAssistantIdx = idx;
+          if (!hasTaskLifecycle) {
+            explicitWorking = false;
+          }
           messages.push({ role: 'assistant', text, timestamp });
         }
       }
@@ -184,9 +221,11 @@ function parseCodexEvents(events: Record<string, unknown>[]): {
     if (eventType === 'turn.started') {
       lastUserIdx = idx;
       explicitDone = false;
+      explicitWorking = true;
     } else if (eventType === 'turn.completed' || eventType === 'turn.failed') {
       lastAssistantIdx = idx;
       explicitDone = true;
+      explicitWorking = false;
     }
   });
 
@@ -195,6 +234,7 @@ function parseCodexEvents(events: Record<string, unknown>[]): {
     lastAssistantIdx,
     lastUserIdx,
     explicitDone,
+    explicitWorking,
   };
 }
 

@@ -4,6 +4,7 @@ import path from 'node:path';
 import type {
   AgentAdapter,
   FindSessionOptions,
+  PermissionMode,
   SessionMessage,
   TurnState,
 } from '../types.js';
@@ -22,9 +23,20 @@ export interface ClaudeAdapterOptions {
   projectsDir?: string;
 }
 
+const CLAUDE_PARLEY_ALLOWED_TOOLS = [
+  'mcp__parley-term__list_agents',
+  'mcp__parley-term__open_agent',
+  'mcp__parley-term__send_message',
+  'mcp__parley-term__wait_for_reply',
+  'mcp__parley-term__read_history',
+  'mcp__parley-term__send_key',
+  'mcp__parley-term__close_agent',
+].join(',');
+
 export class ClaudeAdapter implements AgentAdapter {
   readonly kind = 'claude' as const;
   readonly defaultCommand = 'claude';
+  readonly startupDelayMs = 1500;
   private readonly projectsDir: string;
 
   constructor(options: ClaudeAdapterOptions = {}) {
@@ -33,6 +45,16 @@ export class ClaudeAdapter implements AgentAdapter {
   }
 
   defaultArgs(): string[] {
+    return [];
+  }
+
+  permissionArgs(mode: PermissionMode): string[] {
+    if (mode === 'auto') {
+      return ['--permission-mode', 'acceptEdits', '--allowedTools', CLAUDE_PARLEY_ALLOWED_TOOLS];
+    }
+    if (mode === 'bypass') {
+      return ['--dangerously-skip-permissions'];
+    }
     return [];
   }
 
@@ -94,7 +116,7 @@ export class ClaudeAdapter implements AgentAdapter {
       return { status: 'unknown', messageCount: 0, sessionPath };
     }
 
-    const { messages, lastAssistantIdx, lastUserIdx, explicitDone } =
+    const { messages, lastAssistantIdx, lastUserIdx, explicitDone, explicitWorking } =
       parseClaudeEntries(parseJsonlObjects(raw));
     return buildTurnStateFromMessages(
       sessionPath,
@@ -102,6 +124,7 @@ export class ClaudeAdapter implements AgentAdapter {
       lastAssistantIdx,
       lastUserIdx,
       explicitDone,
+      explicitWorking,
     );
   }
 
@@ -120,11 +143,13 @@ function parseClaudeEntries(entries: Record<string, unknown>[]): {
   lastAssistantIdx: number;
   lastUserIdx: number;
   explicitDone: boolean;
+  explicitWorking: boolean;
 } {
   const messages: SessionMessage[] = [];
   let lastAssistantIdx = -1;
   let lastUserIdx = -1;
   let explicitDone = false;
+  let explicitWorking = false;
 
   entries.forEach((entry, idx) => {
     if (entry.isMeta === true) {
@@ -133,6 +158,14 @@ function parseClaudeEntries(entries: Record<string, unknown>[]): {
 
     const timestamp = typeof entry.timestamp === 'string' ? entry.timestamp : undefined;
     const entryType = typeof entry.type === 'string' ? entry.type : '';
+    if (
+      entryType === 'api-request-blob' ||
+      entryType === 'api-request' ||
+      entryType === 'api-request-shape'
+    ) {
+      return;
+    }
+
     const msgObj =
       entry.message && typeof entry.message === 'object'
         ? (entry.message as Record<string, unknown>)
@@ -145,12 +178,14 @@ function parseClaudeEntries(entries: Record<string, unknown>[]): {
           ? entryType
           : '';
 
-    const text = extractTextContent(msgObj.content ?? entry.content);
+    const rawContent = msgObj.content ?? entry.content;
+    const text = extractTextContent(rawContent);
     if (role === 'user') {
       // Tool result user frames do not necessarily mean a human prompt unless text is present.
       if (text) {
         lastUserIdx = idx;
         explicitDone = false;
+        explicitWorking = true;
         messages.push({ role: 'user', text, timestamp });
       }
       return;
@@ -159,6 +194,13 @@ function parseClaudeEntries(entries: Record<string, unknown>[]): {
     if (role === 'assistant') {
       const stopReason =
         typeof msgObj.stop_reason === 'string' ? msgObj.stop_reason : undefined;
+      const hasToolUse =
+        Array.isArray(rawContent) &&
+        rawContent.some(
+          (block) =>
+            block && typeof block === 'object' && (block as Record<string, unknown>).type === 'tool_use',
+        );
+
       if (text) {
         lastAssistantIdx = idx;
         messages.push({ role: 'assistant', text, timestamp });
@@ -166,17 +208,25 @@ function parseClaudeEntries(entries: Record<string, unknown>[]): {
       if (stopReason === 'end_turn') {
         lastAssistantIdx = idx;
         explicitDone = true;
-      } else if (stopReason === 'tool_use') {
+        explicitWorking = false;
+      } else if (stopReason === 'tool_use' || hasToolUse) {
         explicitDone = false;
+        explicitWorking = true;
+      } else if (text) {
+        explicitWorking = false;
       }
       return;
     }
 
-    if (entryType === 'system' && entry.subtype === 'stop_hook_summary') {
+    if (
+      entryType === 'system' &&
+      (entry.subtype === 'stop_hook_summary' || entry.subtype === 'turn_duration')
+    ) {
       lastAssistantIdx = idx;
       explicitDone = true;
+      explicitWorking = false;
     }
   });
 
-  return { messages, lastAssistantIdx, lastUserIdx, explicitDone };
+  return { messages, lastAssistantIdx, lastUserIdx, explicitDone, explicitWorking };
 }

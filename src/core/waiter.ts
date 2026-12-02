@@ -120,15 +120,34 @@ export async function waitForAgentReply(
         state.status === 'waiting_for_user' ||
         (stallMs > 0 && Date.now() - lastActivityAt >= stallMs && state.status === 'working')
       ) {
+        const hint = state.reason
+          ? `${state.reason}. Inspect tab "${options.agent.label}" (${options.agent.tabId}) or respond via send_key.`
+          : `No session log progress for ${Math.round((Date.now() - lastActivityAt) / 1000)}s. Check tab "${options.agent.label}" (${options.agent.tabId}) for an interactive permission or confirmation prompt.`;
         return {
           outcome: 'waiting_for_user',
           reply: state.latestAssistantMessage,
           sessionPath: options.agent.sessionPath,
           turnState: { ...state, status: 'waiting_for_user' },
           elapsedMs: Date.now() - start,
-          hint: `No session log progress for ${Math.round((Date.now() - lastActivityAt) / 1000)}s. Check tab "${options.agent.label}" (${options.agent.tabId}) for an interactive permission or confirmation prompt.`,
+          hint,
         };
       }
+    } else if (
+      options.adapter.kind !== 'custom' &&
+      stallMs > 0 &&
+      Date.now() - start >= stallMs
+    ) {
+      return {
+        outcome: 'waiting_for_user',
+        sessionPath: undefined,
+        turnState: {
+          status: 'waiting_for_user',
+          messageCount: 0,
+          reason: 'No session log created yet; target may be waiting on a first-run folder trust or startup confirmation prompt',
+        },
+        elapsedMs: Date.now() - start,
+        hint: `No session log created for "${options.agent.label}" after ${Math.round((Date.now() - start) / 1000)}s. Tab ${options.agent.tabId} may be waiting on a first-run trust or confirmation prompt.`,
+      };
     }
 
     if (Date.now() - start >= timeoutMs) {
@@ -147,9 +166,23 @@ export async function waitForAgentReply(
 }
 
 async function getMtimeMs(targetPath: string): Promise<number> {
+  const hashIdx = targetPath.indexOf('#');
+  const basePath = hashIdx >= 0 ? targetPath.slice(0, hashIdx) : targetPath;
+  let maxMtime = 0;
   try {
-    return (await fs.stat(targetPath)).mtimeMs;
+    maxMtime = (await fs.stat(basePath)).mtimeMs;
   } catch {
     return 0;
   }
+  if (basePath.endsWith('.db')) {
+    try {
+      const walMtime = (await fs.stat(`${basePath}-wal`)).mtimeMs;
+      if (walMtime > maxMtime) {
+        maxMtime = walMtime;
+      }
+    } catch {
+      // WAL file may not exist when checkpointed.
+    }
+  }
+  return maxMtime;
 }

@@ -4,6 +4,7 @@ import path from 'node:path';
 import type {
   AgentAdapter,
   FindSessionOptions,
+  PermissionMode,
   SessionMessage,
   TurnState,
 } from '../types.js';
@@ -24,6 +25,7 @@ export interface AntigravityAdapterOptions {
 export class AntigravityAdapter implements AgentAdapter {
   readonly kind = 'antigravity' as const;
   readonly defaultCommand = 'agy';
+  readonly startupDelayMs = 3000;
   private readonly brainDir: string;
 
   constructor(options: AntigravityAdapterOptions = {}) {
@@ -33,6 +35,16 @@ export class AntigravityAdapter implements AgentAdapter {
   }
 
   defaultArgs(): string[] {
+    return [];
+  }
+
+  permissionArgs(mode: PermissionMode): string[] {
+    if (mode === 'auto') {
+      return ['--mode', 'auto'];
+    }
+    if (mode === 'bypass') {
+      return ['--dangerously-skip-permissions'];
+    }
     return [];
   }
 
@@ -86,6 +98,13 @@ export class AntigravityAdapter implements AgentAdapter {
       }
       try {
         const stat = await fs.stat(transcriptPath);
+        if (
+          options.minMtimeMs !== undefined &&
+          stat.birthtimeMs > 0 &&
+          stat.birthtimeMs < cutoff
+        ) {
+          continue;
+        }
         if (stat.isFile() && stat.mtimeMs >= cutoff) {
           candidates.push({ path: transcriptPath, mtimeMs: stat.mtimeMs });
         }
@@ -103,6 +122,10 @@ export class AntigravityAdapter implements AgentAdapter {
           return candidate.path;
         }
       }
+      // Fresh Antigravity transcripts do not include cwd; minMtimeMs + excludePaths already isolate new tabs.
+      if (options.minMtimeMs !== undefined) {
+        return candidates[0]?.path;
+      }
       return undefined;
     }
 
@@ -115,7 +138,7 @@ export class AntigravityAdapter implements AgentAdapter {
       return { status: 'unknown', messageCount: 0, sessionPath };
     }
 
-    const { messages, lastAssistantIdx, lastUserIdx, explicitDone } =
+    const { messages, lastAssistantIdx, lastUserIdx, explicitDone, explicitWorking } =
       parseAntigravityEntries(parseJsonlObjects(raw));
     return buildTurnStateFromMessages(
       sessionPath,
@@ -123,6 +146,7 @@ export class AntigravityAdapter implements AgentAdapter {
       lastAssistantIdx,
       lastUserIdx,
       explicitDone,
+      explicitWorking,
     );
   }
 
@@ -141,11 +165,13 @@ function parseAntigravityEntries(entries: Record<string, unknown>[]): {
   lastAssistantIdx: number;
   lastUserIdx: number;
   explicitDone: boolean;
+  explicitWorking: boolean;
 } {
   const messages: SessionMessage[] = [];
   let lastAssistantIdx = -1;
   let lastUserIdx = -1;
   let explicitDone = false;
+  let explicitWorking = false;
 
   entries.forEach((entry, idx) => {
     const type = typeof entry.type === 'string' ? entry.type : '';
@@ -156,6 +182,7 @@ function parseAntigravityEntries(entries: Record<string, unknown>[]): {
     if (type === 'USER_INPUT') {
       lastUserIdx = idx;
       explicitDone = false;
+      explicitWorking = true;
       if (text) {
         messages.push({ role: 'user', text, timestamp });
       }
@@ -168,23 +195,25 @@ function parseAntigravityEntries(entries: Record<string, unknown>[]): {
         lastAssistantIdx = idx;
         messages.push({ role: 'assistant', text, timestamp });
       }
-      if (status === 'DONE' && toolCalls.length === 0 && text.length > 0) {
+      if (toolCalls.length > 0 || status !== 'DONE') {
+        explicitDone = false;
+        explicitWorking = true;
+      } else if (status === 'DONE' && text.length > 0) {
         lastAssistantIdx = idx;
         explicitDone = true;
-      } else if (toolCalls.length > 0) {
-        explicitDone = false;
+        explicitWorking = false;
       }
     }
   });
 
-  return { messages, lastAssistantIdx, lastUserIdx, explicitDone };
+  return { messages, lastAssistantIdx, lastUserIdx, explicitDone, explicitWorking };
 }
 
 async function readTranscriptHead(filePath: string): Promise<string> {
   try {
     const handle = await fs.open(filePath, 'r');
     try {
-      const buffer = Buffer.alloc(16 * 1024);
+      const buffer = Buffer.alloc(64 * 1024);
       const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
       return buffer.subarray(0, bytesRead).toString('utf8');
     } finally {

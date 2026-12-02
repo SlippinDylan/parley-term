@@ -131,14 +131,37 @@ export async function readRecentFiles(
   return matched;
 }
 
-export async function readFirstJsonlLine(filePath: string): Promise<Record<string, unknown> | undefined> {
+export async function readFirstJsonlLine(
+  filePath: string,
+  maxBytes = 2 * 1024 * 1024,
+): Promise<Record<string, unknown> | undefined> {
   try {
     const handle = await fs.open(filePath, 'r');
     try {
-      const buffer = Buffer.alloc(16 * 1024);
-      const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-      const chunk = buffer.subarray(0, bytesRead).toString('utf8');
-      const firstLine = chunk.split('\n')[0]?.trim();
+      const chunkSize = 32 * 1024;
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      let position = 0;
+
+      while (totalBytes < maxBytes) {
+        const toRead = Math.min(chunkSize, maxBytes - totalBytes);
+        const buffer = Buffer.allocUnsafe(toRead);
+        const { bytesRead } = await handle.read(buffer, 0, toRead, position);
+        if (bytesRead <= 0) {
+          break;
+        }
+        const slice = buffer.subarray(0, bytesRead);
+        const newlineIndex = slice.indexOf(0x0a);
+        if (newlineIndex >= 0) {
+          chunks.push(slice.subarray(0, newlineIndex));
+          break;
+        }
+        chunks.push(slice);
+        totalBytes += bytesRead;
+        position += bytesRead;
+      }
+
+      const firstLine = Buffer.concat(chunks).toString('utf8').trim();
       if (!firstLine) {
         return undefined;
       }
@@ -168,6 +191,7 @@ export function buildTurnStateFromMessages(
   lastAssistantIdx: number,
   lastUserIdx: number,
   explicitDone = false,
+  explicitWorking = false,
 ): TurnState {
   const assistantMessages = messages.filter((m) => m.role === 'assistant');
   const latestAssistantMessage = assistantMessages.at(-1)?.text;
@@ -180,7 +204,7 @@ export function buildTurnStateFromMessages(
     };
   }
 
-  if (lastUserIdx > lastAssistantIdx) {
+  if (explicitWorking || lastUserIdx > lastAssistantIdx) {
     return {
       status: 'working',
       latestAssistantMessage,
