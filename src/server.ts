@@ -6,6 +6,7 @@ import {
   type AdapterRegistryOptions,
 } from './adapters/index.js';
 import { deliverAgentMessage, defaultSleep, type SleepFn } from './core/messaging.js';
+import { defaultIsAgentProcessAlive, type AgentProcessChecker } from './core/process.js';
 import { AgentRegistry } from './core/registry.js';
 import { waitForAgentReply, type PidChecker } from './core/waiter.js';
 import { resolveDriver, type DriverFactoryOptions } from './drivers/index.js';
@@ -28,6 +29,7 @@ export interface ParleyServerOptions {
   env?: NodeJS.ProcessEnv;
   sleep?: SleepFn;
   isPidAlive?: PidChecker;
+  isAgentProcessAlive?: AgentProcessChecker;
 }
 
 export function formatToolError(error: unknown): {
@@ -63,6 +65,87 @@ export function resolvePermissionMode(
   return 'default';
 }
 
+type ArgConflictGroup = 'sandbox' | 'approval' | 'permissionMode' | 'allowedTools';
+
+const FLAG_CONFLICT_GROUPS: Record<string, ArgConflictGroup[]> = {
+  '-s': ['sandbox'],
+  '--sandbox': ['sandbox'],
+  '-a': ['approval'],
+  '--ask-for-approval': ['approval'],
+  '--full-auto': ['sandbox', 'approval'],
+  '--approve-for-me': ['approval'],
+  '--dangerously-bypass-approvals-and-sandbox': ['sandbox', 'approval'],
+  '--permission-mode': ['permissionMode'],
+  '--dangerously-skip-permissions': ['permissionMode'],
+  '--always-approve': ['permissionMode'],
+  '--mode': ['permissionMode'],
+  '--auto': ['permissionMode'],
+  '--allowedTools': ['allowedTools'],
+  '--allowed-tools': ['allowedTools'],
+};
+
+const STARTUP_ALIVE_POLL_INTERVAL_MS = 300;
+const STARTUP_ALIVE_MAX_ATTEMPTS = 10;
+
+const VALUE_TAKING_FLAGS = new Set([
+  '-s',
+  '--sandbox',
+  '-a',
+  '--ask-for-approval',
+  '--permission-mode',
+  '--mode',
+  '--allowedTools',
+  '--allowed-tools',
+]);
+
+function extractFlagName(token: string): string {
+  const eqIndex = token.indexOf('=');
+  return eqIndex >= 0 ? token.slice(0, eqIndex) : token;
+}
+
+export function filterConflictingPermissionArgs(
+  permissionArgs: string[],
+  userArgs: string[],
+): string[] {
+  if (permissionArgs.length === 0 || userArgs.length === 0) {
+    return permissionArgs;
+  }
+
+  const overriddenGroups = new Set<ArgConflictGroup>();
+  for (const token of userArgs) {
+    const groups = FLAG_CONFLICT_GROUPS[extractFlagName(token)];
+    if (groups) {
+      for (const group of groups) {
+        overriddenGroups.add(group);
+      }
+    }
+  }
+
+  if (overriddenGroups.size === 0) {
+    return permissionArgs;
+  }
+
+  const filtered: string[] = [];
+  for (let i = 0; i < permissionArgs.length; i += 1) {
+    const token = permissionArgs[i];
+    if (token === undefined) {
+      continue;
+    }
+    const flagName = extractFlagName(token);
+    const groups = FLAG_CONFLICT_GROUPS[flagName];
+    const conflicts = Boolean(groups?.some((g) => overriddenGroups.has(g)));
+    const consumesNext = !token.includes('=') && VALUE_TAKING_FLAGS.has(flagName);
+    if (conflicts) {
+      if (consumesNext && i + 1 < permissionArgs.length) {
+        i += 1;
+      }
+      continue;
+    }
+    filtered.push(token);
+  }
+  return filtered;
+}
+
 export function createParleyServer(options: ParleyServerOptions): McpServer {
   const server = new McpServer({
     name: 'parley-term',
@@ -71,6 +154,7 @@ export function createParleyServer(options: ParleyServerOptions): McpServer {
 
   const adapters = createAdapterRegistry(options.adapterOptions);
   const registry = new AgentRegistry(adapters, options.env);
+  const isAgentProcessAlive = options.isAgentProcessAlive ?? defaultIsAgentProcessAlive;
   let resolvedDriverPromise: Promise<TerminalDriver> | undefined;
 
   const getDriver = async (): Promise<TerminalDriver> => {
@@ -179,9 +263,13 @@ export function createParleyServer(options: ParleyServerOptions): McpServer {
         }
 
         const resolvedMode = resolvePermissionMode(permissionMode, options.env);
+        const permissionFlags = filterConflictingPermissionArgs(
+          adapter.permissionArgs?.(resolvedMode) ?? [],
+          args ?? [],
+        );
         const mergedArgs = [
           ...adapter.defaultArgs(),
-          ...(adapter.permissionArgs?.(resolvedMode) ?? []),
+          ...permissionFlags,
           ...(args ?? []),
         ];
         const tabLabel = label ?? `${agent}-${Date.now().toString(36).slice(-4)}`;
@@ -195,9 +283,10 @@ export function createParleyServer(options: ParleyServerOptions): McpServer {
           focus,
         });
 
+        const sleep = options.sleep ?? defaultSleep;
         const startupDelayMs = adapter.startupDelayMs ?? 0;
         if (startupDelayMs > 0) {
-          await (options.sleep ?? defaultSleep)(startupDelayMs);
+          await sleep(startupDelayMs);
         }
 
         const managed = registry.register({
@@ -212,6 +301,19 @@ export function createParleyServer(options: ParleyServerOptions): McpServer {
           openedAtMs,
           createdAt: new Date(openedAtMs).toISOString(),
         });
+
+        if (agent !== 'custom') {
+          let alive = await isAgentProcessAlive(managed, adapter);
+          for (let attempt = 1; alive === false && attempt < STARTUP_ALIVE_MAX_ATTEMPTS; attempt += 1) {
+            await sleep(STARTUP_ALIVE_POLL_INTERVAL_MS);
+            alive = await isAgentProcessAlive(managed, adapter);
+          }
+          if (alive === false) {
+            throw new Error(
+              `Launched "${agent}" in tab ${managed.tabId} ("${managed.label}"), but the CLI exited back to the shell immediately. Check the tab for CLI flag or startup errors.`,
+            );
+          }
+        }
 
         return jsonContent({
           driver: driver.kind,
@@ -255,6 +357,15 @@ export function createParleyServer(options: ParleyServerOptions): McpServer {
       try {
         const { driver, agent } = await resolveManagedAgent(target);
         const adapter = adapters[agent.agentKind];
+
+        if (agent.agentKind !== 'custom') {
+          const alive = await isAgentProcessAlive(agent, adapter);
+          if (alive === false) {
+            throw new Error(
+              `Refusing to send message: "${agent.agentKind}" is not running in tab "${agent.label}" (${agent.tabId}); the CLI exited back to the shell.`,
+            );
+          }
+        }
 
         if (!agent.sessionPath && agent.agentKind !== 'custom') {
           agent.sessionPath = await adapter.findSessionFile({
@@ -303,15 +414,17 @@ export function createParleyServer(options: ParleyServerOptions): McpServer {
         .min(1)
         .max(3600)
         .optional()
-        .default(300)
-        .describe('Maximum seconds to wait before returning timeout.'),
+        .default(120)
+        .describe(
+          'Maximum seconds to wait before returning timeout (default 120; keep <= 120 to stay within typical MCP client call timeouts and poll again if needed).',
+        ),
       stallWarningSeconds: z
         .number()
         .int()
         .min(0)
         .max(1800)
         .optional()
-        .default(180)
+        .default(60)
         .describe('Return early with waiting_for_user if no log activity occurs for this many seconds (0 disables).'),
       sessionPath: z
         .string()
@@ -335,6 +448,7 @@ export function createParleyServer(options: ParleyServerOptions): McpServer {
           signal: extra.signal,
           sleep: options.sleep,
           isPidAlive: options.isPidAlive,
+          isAgentProcessAlive,
           getExcludePaths: () => registry.claimedSessionPaths(agent.tabId),
         });
 

@@ -1,6 +1,7 @@
 import { promises as fs } from 'node:fs';
 import type { AgentAdapter, ManagedAgent, TurnState } from '../types.js';
 import { defaultSleep, type SleepFn } from './messaging.js';
+import { defaultIsAgentProcessAlive, type AgentProcessChecker } from './process.js';
 
 export type PidChecker = (pid: number) => boolean;
 
@@ -23,6 +24,7 @@ export interface WaitForReplyOptions {
   signal?: AbortSignal;
   sleep?: SleepFn;
   isPidAlive?: PidChecker;
+  isAgentProcessAlive?: AgentProcessChecker;
   getExcludePaths?: () => ReadonlySet<string>;
 }
 
@@ -44,6 +46,7 @@ export async function waitForAgentReply(
   const stallMs = (options.stallWarningSeconds ?? 180) * 1000;
   const sleep = options.sleep ?? defaultSleep;
   const isPidAlive = options.isPidAlive ?? defaultIsPidAlive;
+  const isAgentProcessAlive = options.isAgentProcessAlive ?? defaultIsAgentProcessAlive;
 
   const baseline = options.agent.lastTurnBaseline;
   let lastObservedMtimeMs = 0;
@@ -62,17 +65,6 @@ export async function waitForAgentReply(
         turnState: lastState,
         elapsedMs: Date.now() - start,
         hint: 'Wait operation aborted by caller.',
-      };
-    }
-
-    if (options.agent.pid && !isPidAlive(options.agent.pid)) {
-      return {
-        outcome: 'exited',
-        reply: lastState.latestAssistantMessage,
-        sessionPath: options.agent.sessionPath,
-        turnState: { ...lastState, status: 'exited' },
-        elapsedMs: Date.now() - start,
-        hint: `Agent process (PID ${options.agent.pid}) is no longer running. Inspect tab ${options.agent.tabId}.`,
       };
     }
 
@@ -147,6 +139,21 @@ export async function waitForAgentReply(
         },
         elapsedMs: Date.now() - start,
         hint: `No session log created for "${options.agent.label}" after ${Math.round((Date.now() - start) / 1000)}s. Tab ${options.agent.tabId} may be waiting on a first-run trust or confirmation prompt.`,
+      };
+    }
+
+    const pidDead = Boolean(options.agent.pid && !isPidAlive(options.agent.pid));
+    const cliAlive = pidDead ? false : await isAgentProcessAlive(options.agent, options.adapter);
+    if (pidDead || cliAlive === false) {
+      return {
+        outcome: 'exited',
+        reply: lastState.latestAssistantMessage,
+        sessionPath: options.agent.sessionPath,
+        turnState: { ...lastState, status: 'exited' },
+        elapsedMs: Date.now() - start,
+        hint: pidDead
+          ? `Agent process (PID ${options.agent.pid}) is no longer running. Inspect tab ${options.agent.tabId}.`
+          : `CLI process "${options.agent.agentKind}" is not running in tab "${options.agent.label}" (${options.agent.tabId}; shell fell back to idle prompt).`,
       };
     }
 

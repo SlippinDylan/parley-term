@@ -4,7 +4,9 @@ import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createParleyServer } from '../src/server.js';
+import { createParleyServer, filterConflictingPermissionArgs } from '../src/server.js';
+import { checkAgentProcessAlive } from '../src/core/process.js';
+import { CodexAdapter } from '../src/adapters/index.js';
 import type { OpenTabOptions, TerminalDriver, TerminalKey, TerminalTab } from '../src/types.js';
 
 class MockDriver implements TerminalDriver {
@@ -98,6 +100,7 @@ describe('Parley MCP Server E2E', () => {
       env: { PARLEY_SELF_TAB_ID: 'existing-user-tab' },
       sleep: async () => undefined,
       isPidAlive: () => true,
+      isAgentProcessAlive: async () => true,
     });
 
     const client = new Client({ name: 'test-client', version: '0.1.0' });
@@ -217,6 +220,7 @@ describe('Parley MCP Server E2E', () => {
       adapterOptions: { codexSessionsDir: codexDir },
       sleep: async () => undefined,
       isPidAlive: () => true,
+      isAgentProcessAlive: async () => true,
     });
 
     const client = new Client({ name: 'test-client', version: '0.1.0' });
@@ -280,6 +284,7 @@ describe('Parley MCP Server E2E', () => {
       adapterOptions: { codexSessionsDir: codexDir },
       sleep: async () => undefined,
       isPidAlive: () => true,
+      isAgentProcessAlive: async () => true,
     });
 
     const client = new Client({ name: 'test-client', version: '0.1.0' });
@@ -353,6 +358,7 @@ describe('Parley MCP Server E2E', () => {
       env: { PARLEY_PERMISSION_MODE: 'auto' },
       sleep: async () => undefined,
       isPidAlive: () => true,
+      isAgentProcessAlive: async () => true,
     });
 
     const client = new Client({ name: 'test-client', version: '0.1.2' });
@@ -401,6 +407,166 @@ describe('Parley MCP Server E2E', () => {
       expect.stringContaining('mcp__parley-term__open_agent'),
     ]);
 
+    // Explicit --sandbox read-only strips conflicting -s workspace-write from PARLEY_PERMISSION_MODE=auto
+    await client.callTool({
+      name: 'open_agent',
+      arguments: {
+        agent: 'codex',
+        cwd: '/tmp/repo',
+        label: 'readonly-codex',
+        args: ['--sandbox', 'read-only'],
+      },
+    });
+    expect(driver.openedOptions.at(-1)?.args).toEqual([
+      '-c',
+      'check_for_update_on_startup=false',
+      '-a',
+      'never',
+      '--sandbox',
+      'read-only',
+    ]);
+    expect(
+      filterConflictingPermissionArgs(
+        ['-a', 'never', '-s', 'workspace-write'],
+        ['--dangerously-bypass-approvals-and-sandbox'],
+      ),
+    ).toEqual([]);
+    expect(
+      filterConflictingPermissionArgs(['-a', 'never', '-s', 'workspace-write'], ['--full-auto']),
+    ).toEqual([]);
+    expect(
+      filterConflictingPermissionArgs(['-a', 'never', '-s', 'workspace-write'], ['--approve-for-me']),
+    ).toEqual(['-s', 'workspace-write']);
+
     await Promise.all([client.close(), server.close()]);
+  });
+
+  it('detects crashed CLI subprocesses (open_agent, send_message, wait_for_reply) via checkAgentProcessAlive', async () => {
+    const adapter = new CodexAdapter();
+    expect(
+      await checkAgentProcessAlive(
+        { pid: 69911, tty: '/dev/ttys001', agentKind: 'codex' },
+        adapter,
+        async () => ({
+          stdout: '69911 69910 ttys001 -/bin/zsh\n69999 69911 ttys001 codex --sandbox read-only\n',
+          stderr: '',
+        }),
+        'darwin',
+      ),
+    ).toBe(true);
+    expect(
+      await checkAgentProcessAlive(
+        { pid: 69911, tty: '/dev/ttys001', agentKind: 'codex' },
+        adapter,
+        async () => ({
+          stdout: '69911 69910 ttys001 -/bin/zsh\n',
+          stderr: '',
+        }),
+        'darwin',
+      ),
+    ).toBe(false);
+
+    let agentAlive = true;
+    const driver = new MockDriver();
+    const server = createParleyServer({
+      version: '0.1.3',
+      driver,
+      sleep: async () => undefined,
+      isPidAlive: () => true,
+      isAgentProcessAlive: async () => agentAlive,
+    });
+
+    const client = new Client({ name: 'test-client', version: '0.1.3' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    const opened = await client.callTool({
+      name: 'open_agent',
+      arguments: { agent: 'codex', cwd: '/tmp/repo', label: 'crashed-codex' },
+    });
+    expect(opened.isError).toBeFalsy();
+
+    // Simulate Codex exiting back to zsh before send_message / wait_for_reply
+    agentAlive = false;
+
+    const sendRes = await client.callTool({
+      name: 'send_message',
+      arguments: { target: 'crashed-codex', message: 'should refuse bare shell' },
+    });
+    expect(sendRes.isError).toBe(true);
+    expect((sendRes.content[0] as { text: string }).text).toContain('exited back to the shell');
+    expect(driver.sentTexts).toHaveLength(0);
+
+    const waitRes = await client.callTool({
+      name: 'wait_for_reply',
+      arguments: { target: 'crashed-codex', timeoutSeconds: 5 },
+    });
+    const waitPayload = JSON.parse((waitRes.content[0] as { text: string }).text) as {
+      outcome: string;
+      hint: string;
+    };
+    expect(waitPayload.outcome).toBe('exited');
+    expect(waitPayload.hint).toContain('fell back to idle prompt');
+
+    await Promise.all([client.close(), server.close()]);
+  });
+
+  it('polls startup liveness briefly for slow shells before failing on immediate CLI exit', async () => {
+    let checkCount = 0;
+    const sleepCalls: number[] = [];
+    const driver = new MockDriver();
+    const server = createParleyServer({
+      version: '0.1.3',
+      driver,
+      sleep: async (ms) => {
+        sleepCalls.push(ms);
+      },
+      isPidAlive: () => true,
+      isAgentProcessAlive: async () => {
+        checkCount += 1;
+        // Simulate slow .zshrc: false on first 2 checks, alive on 3rd
+        return checkCount >= 3;
+      },
+    });
+
+    const client = new Client({ name: 'test-client', version: '0.1.3' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    const slowOpenRes = await client.callTool({
+      name: 'open_agent',
+      arguments: { agent: 'codex', cwd: '/tmp/repo', label: 'slow-shell-codex' },
+    });
+    expect(slowOpenRes.isError).toBeFalsy();
+    expect(checkCount).toBe(3);
+    // 1 startupDelayMs (1500) + 2 retry sleeps (300, 300)
+    expect(sleepCalls).toEqual([1500, 300, 300]);
+
+    // Always false across all 10 attempts should fail with immediate exit error
+    let alwaysDeadCount = 0;
+    const deadDriver = new MockDriver();
+    const deadServer = createParleyServer({
+      version: '0.1.3',
+      driver: deadDriver,
+      sleep: async () => undefined,
+      isPidAlive: () => true,
+      isAgentProcessAlive: async () => {
+        alwaysDeadCount += 1;
+        return false;
+      },
+    });
+    const deadClient = new Client({ name: 'test-client-dead', version: '0.1.3' });
+    const [deadClientTransport, deadServerTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([deadServer.connect(deadServerTransport), deadClient.connect(deadClientTransport)]);
+
+    const deadOpenRes = await deadClient.callTool({
+      name: 'open_agent',
+      arguments: { agent: 'codex', cwd: '/tmp/repo', label: 'dead-codex' },
+    });
+    expect(deadOpenRes.isError).toBe(true);
+    expect((deadOpenRes.content[0] as { text: string }).text).toContain('exited back to the shell immediately');
+    expect(alwaysDeadCount).toBe(10);
+
+    await Promise.all([client.close(), server.close(), deadClient.close(), deadServer.close()]);
   });
 });
