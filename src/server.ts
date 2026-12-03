@@ -221,7 +221,12 @@ export function createParleyServer(options: ParleyServerOptions): McpServer {
       agent: z
         .enum(AGENT_KINDS)
         .describe('CLI kind to launch: codex, claude, antigravity, opencode, grok, or custom.'),
-      cwd: z.string().min(1).describe('Working directory for the new tab.'),
+      cwd: z
+        .string()
+        .min(1)
+        .describe(
+          "Working directory for the new tab. Default to the caller's current active workspace or project directory (e.g. current repo or Desktop) so child session history stays grouped with the user's workspace; do not pass an external log, transcript, cache, or attachment directory unless explicitly requested.",
+        ),
       label: z
         .string()
         .min(1)
